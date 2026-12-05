@@ -1,4 +1,5 @@
 """inspect_video：分 P / 播放列表解析（mock 网络）。"""
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -218,6 +219,94 @@ class InspectCookieInjectionTest(unittest.TestCase):
         self.assertTrue(out["ok"])
         self.assertNotIn("http_headers", captured["opts"])
         self.assertNotIn("cookiefile", captured["opts"])
+
+
+class TestMonidYouTube(unittest.TestCase):
+    url = "https://www.youtube.com/watch?v=c0000000000"
+
+    def setUp(self):
+        self.enterContext(mock.patch.dict("os.environ", {"MONID_API_KEY": "test-key"}))
+        self.enterContext(mock.patch.object(inspect_mod, "assert_public_http_url"))
+        self.post = self.enterContext(mock.patch.object(inspect_mod, "public_post"))
+        self.ydl = self.enterContext(mock.patch("yt_dlp.YoutubeDL"))
+        self.cookie_lookup = self.enterContext(
+            mock.patch("app.services.cookie_manager.CookieConfigManager.get", return_value="")
+        )
+
+    def test_monid_key_only(self):
+        self.post.return_value.status_code = 200
+        self.post.return_value.json.return_value = {
+            "status": "COMPLETED", "output": {"title": "第一讲", "duration": 42},
+        }
+
+        result = inspect_mod.inspect_video(self.url)
+
+        self.post.assert_called_once()
+        args, kwargs = self.post.call_args
+        self.assertEqual(args, ("https://api.monid.ai/v1/run",))
+        self.assertEqual(kwargs["headers"]["Authorization"], "Bearer test-key")
+        self.assertEqual(json.loads(kwargs["data"]), {
+            "provider": "api.kadec0.xyz",
+            "endpoint": "/v1/youtube",
+            "input": {"queryParams": {"video_id": "c0000000000", "transcript": "false"}},
+        })
+        self.ydl.assert_not_called()
+        self.cookie_lookup.assert_not_called()
+        self.assertEqual(result, {
+            "ok": True, "platform": "youtube", "kind": "single", "title": "第一讲",
+            "video_id": "c0000000000", "total": 1, "truncated": False,
+            "entries": [{
+                "p": 1, "title": "第一讲", "duration": 42, "url": self.url,
+                "video_id": "c0000000000",
+            }],
+        })
+
+    def test_vendor_not_found_matches_ytdlp_error(self):
+        from yt_dlp.utils import DownloadError
+
+        self.post.return_value.status_code = 200
+        self.post.return_value.json.return_value = {
+            "status": "COMPLETED",
+            "providerResponse": {"httpStatus": 404, "error": "Not Found"},
+        }
+        monid_result = inspect_mod.inspect_video(self.url)
+        self.ydl.assert_not_called()
+        self.post.assert_called_once()
+
+        self.ydl.return_value.__enter__.return_value.extract_info.side_effect = (
+            DownloadError("HTTP Error 404: Not Found")
+        )
+        with mock.patch.dict("os.environ", {"MONID_API_KEY": ""}):
+            self.assertEqual(monid_result, inspect_mod.inspect_video(self.url))
+        self.assertEqual(monid_result, {
+            "ok": False, "platform": "youtube", "error": "HTTP Error 404: Not Found",
+        })
+
+    def test_async_run_polls_until_completed(self):
+        self.post.return_value.status_code = 202
+        self.post.return_value.json.return_value = {"runId": "example-run"}
+        with mock.patch.object(inspect_mod, "public_get") as get, mock.patch.object(
+            inspect_mod.time, "sleep",
+        ):
+            get.return_value.status_code = 200
+            get.return_value.json.side_effect = [
+                {"status": "RUNNING"},
+                {"status": "COMPLETED", "output": {"title": "第一讲", "duration": 42}},
+            ]
+            result = inspect_mod.inspect_video(self.url)
+        self.assertEqual(get.call_count, 2)
+        for call in get.call_args_list:
+            self.assertEqual(call.args, ("https://api.monid.ai/v1/runs/example-run",))
+        self.assertEqual(result["title"], "第一讲")
+
+    def test_watch_link_with_playlist_keeps_ytdlp(self):
+        self.ydl.return_value.__enter__.return_value.extract_info.return_value = {
+            "_type": "playlist", "entries": [{"id": "c0000000000"}],
+        }
+        result = inspect_mod.inspect_video(self.url + "&list=PLxxx")
+        self.post.assert_not_called()
+        self.ydl.assert_called_once()
+        self.assertEqual(result["entries"][0]["url"], self.url)
 
 
 if __name__ == "__main__":

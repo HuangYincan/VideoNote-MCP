@@ -43,6 +43,12 @@ Choose your client and transcription setup, then restart the client or reconnect
 
 [Full installation guide (Chinese)](docs/04-使用手册.md#安装) · [Configuration and platform login (Chinese)](docs/04-使用手册.md#配置装完必做)
 
+### Using Monid (optional)
+
+Set `MONID_API_KEY` in the MCP server environment to fetch titles and durations for individual YouTube videos through Monid during link inspection.
+Playlists and media downloads continue to use the existing flow.
+[Monid docs](https://docs.monid.ai)
+
 ## Input Data
 
 - **Online links:** video links from Bilibili, YouTube, Douyin, TikTok, Kuaishou, Xiaohongshu and other sites, plus podcast / audio links such as Xiaoyuzhou.
