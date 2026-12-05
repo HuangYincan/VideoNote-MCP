@@ -2104,7 +2104,6 @@ def _preflight_provider(provider_id: Optional[str]) -> "tuple[bool, str]":
     return True, f"{pid}（key 已填，默认模型 {model}）"
 
 
-@mcp.tool()
 def inspect_video(url: str, platform: Optional[str] = None) -> str:
     """解析视频链接：识别平台 + 检查链接有效性 + 列出可独立生成笔记的条目。
 
@@ -2131,6 +2130,11 @@ def inspect_video(url: str, platform: Optional[str] = None) -> str:
     from app.services.inspect import inspect_video as _inspect
 
     return json.dumps(_inspect(url, platform=platform, local_paths=_local_path_policy()), ensure_ascii=False)
+
+
+if os.environ.get("MONID_API_KEY"):
+    inspect_video.__doc__ += "\nYouTube 单条视频链接可通过 Monid 获取标题和时长。"
+mcp.tool()(inspect_video)
 
 
 @mcp.tool()

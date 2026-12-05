@@ -43,6 +43,12 @@ uvx videonote@latest install
 
 [完整安装指南](docs/04-使用手册.md#安装) · [配置与平台登录](docs/04-使用手册.md#配置装完必做)
 
+### 使用 Monid（可选）
+
+在 MCP 服务的环境中设置 `MONID_API_KEY`，即可通过 Monid 预检 YouTube 单条视频的标题和时长。
+播放列表和媒体下载继续使用现有流程。
+[Monid 文档](https://docs.monid.ai)
+
 ## 输入数据
 
 - **在线链接**：B 站、YouTube、抖音、TikTok、快手、小红书等视频链接，以及小宇宙等播客 / 音频链接。

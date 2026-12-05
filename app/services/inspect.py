@@ -5,16 +5,23 @@ Agent 按单视频流程处理；本模块不批量提交。
 """
 from __future__ import annotations
 
+import json
 import logging
 import math
+import os
+import re
+import time
 from typing import List, Optional
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
 from app.downloaders.common import public_get_retry
 from app.utils.local_paths import LocalPathPolicy, coerce_local_path
 from app.utils.media_source import detect_platform
 from app.utils.url_safety import (
     assert_public_http_url,
+    host_matches,
+    public_get,
+    public_post,
     public_replay_url,
     sanitize_error_text,
     sanitize_url,
@@ -23,6 +30,8 @@ from app.utils.url_safety import (
 logger = logging.getLogger(__name__)
 
 _MAX_ENTRIES = 200
+_MONID_API = "https://api.monid.ai"
+_MONID_TIMEOUT = 30
 _UA = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
@@ -267,10 +276,80 @@ def _inspect_xiaohongshu(url: str) -> dict:
     }
 
 
+def _monid_video_id(url: str) -> Optional[str]:
+    parsed = urlparse(url)
+    query = parse_qs(parsed.query, keep_blank_values=True)
+    if "list" in query:
+        return None
+    if host_matches(url, "youtu.be"):
+        vid = parsed.path.removeprefix("/")
+    elif host_matches(url, "youtube.com") and parsed.path == "/watch":
+        vid = query.get("v", [""])[0]
+    elif host_matches(url, "youtube.com") and parsed.path.startswith("/shorts/"):
+        vid = parsed.path.removeprefix("/shorts/")
+    else:
+        return None
+    return vid if re.fullmatch(r"[A-Za-z0-9_-]{11}", vid) else None
+
+
+def _monid_youtube_info(video_id: str, key: str) -> dict:
+    from yt_dlp.utils import DownloadError
+
+    headers = {"Authorization": f"Bearer {key}"}
+    payload = {
+        "provider": "api.kadec0.xyz",
+        "endpoint": "/v1/youtube",
+        "input": {"queryParams": {"video_id": video_id, "transcript": "false"}},
+    }
+    deadline = time.monotonic() + _MONID_TIMEOUT
+    response = public_post(
+        f"{_MONID_API}/v1/run",
+        headers={**headers, "Content-Type": "application/json; charset=utf-8"},
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        allow_redirects=False,
+        timeout=_MONID_TIMEOUT,
+    )
+    if response.status_code not in (200, 202):
+        raise ValueError(f"Monid 请求失败（HTTP {response.status_code}）")
+    run = response.json()
+    if response.status_code == 202:
+        poll_url = f"{_MONID_API}/v1/runs/{quote(run['runId'], safe='')}"
+        while True:
+            if deadline - time.monotonic() <= 2:
+                raise ValueError("Monid 运行超时")
+            time.sleep(2)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ValueError("Monid 运行超时")
+            response = public_get(
+                poll_url, headers=headers, allow_redirects=False, timeout=remaining,
+            )
+            if response.status_code != 200:
+                raise ValueError(f"Monid 查询失败（HTTP {response.status_code}）")
+            run = response.json()
+            if run.get("status") in ("COMPLETED", "FAILED", "TIMED_OUT", "STOPPED", "BLOCKED"):
+                break
+
+    if run.get("status") not in (None, "COMPLETED"):
+        raise ValueError(f"Monid 运行失败（{run['status']}）")
+    provider_response = run.get("providerResponse") or {}
+    status = provider_response.get("httpStatus", 200)
+    if status >= 400:
+        raise DownloadError(f"HTTP Error {status}: {provider_response.get('error')}")
+    output = run["output"]
+    return {"id": video_id, "title": output.get("title"), "duration": output.get("duration")}
+
+
 def _inspect_ytdlp(url: str, platform: str) -> dict:
     """YouTube / generic：extract_flat 列出播放列表，否则单条。"""
     # SSRF 防护（docs/05 第 16 轮 A1）：yt-dlp 边界先校验
     assert_public_http_url(url)
+    if platform == "youtube" and (key := os.environ.get("MONID_API_KEY")):
+        if video_id := _monid_video_id(url):
+            from app.downloaders.common import ytdlp_retry
+
+            info = ytdlp_retry(_monid_youtube_info, video_id, key)
+            return _inspect_single(info, url, platform)
     import yt_dlp
 
     from app.downloaders.youtube_downloader import _apply_proxy
@@ -349,6 +428,10 @@ def _inspect_ytdlp(url: str, platform: str) -> dict:
             "entries": entries,
         }
 
+    return _inspect_single(info, url, platform)
+
+
+def _inspect_single(info: dict, url: str, platform: str) -> dict:
     vid = info.get("id")
     page_url = info.get("webpage_url") or url
     replay = public_replay_url(page_url) or page_url
