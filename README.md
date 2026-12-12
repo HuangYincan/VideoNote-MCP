@@ -50,6 +50,12 @@ uvx videonote@latest install
 - **音频 / 录音**：MP3、WAV、M4A、FLAC 等文件，适合播客、讲座和会议录音；多段录音可先合并再转写。
 - **字幕 / 文字稿**：SRT、VTT、JSON 转写结果或 TXT 等文本，可提供文件或直接粘贴内容，由对话助手直接整理笔记，无需重新转写。
 
+## 自适应视频理解
+
+默认 `auto` 先读字幕，再按任务目的、标题和字幕内容判断是否需要画面。只要文字时用 `media_mode="speed"`，需要完整音视频时用 `media_mode="quality"`。已有任务可用 `inspect_video_segment(task_id, start, end, question)` 回看最多 60 秒。
+
+运行 `videonote setup → ④ 其他 → 视频理解与素材策略`，选择本地抽帧（默认）、WeMM 本地 GGUF 权重、Google Gemini API、本机服务或远程 HTTPS 服务。使用 `videonote wemm list` 查看本地权重与 `wemm-native` 运行程序状态。[通用中转站](docs/04-使用手册.md#使用中转站或自定义-api)支持用 API 地址和密钥拉取模型列表，或手填任意模型 ID。按协议发送截图与字幕、仅字幕或含可用原声的 MP4。详见[配置与调用示例](docs/04-使用手册.md#视频理解与素材策略)。
+
 ## 导出格式
 
 - **字幕**：支持 SRT、VTT 和 JSON，适合保存时间轴或导入其他工具。

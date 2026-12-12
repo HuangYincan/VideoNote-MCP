@@ -22,6 +22,7 @@ from videonote_mcp.config import (
     resolve_int_config,
     set_app_config,
     setup_environment,
+    update_app_config,
 )
 from videonote_mcp.task_artifacts import (
     read_task_status,
@@ -844,11 +845,186 @@ def _wizard_transcriber(inq) -> None:
         return  # 左键/Ctrl-C → 返回主菜单
 
 
+def _wemm_choices():
+    from app.video_providers import wemm_models as models
+
+    return [(f"WeMM-Video-{size} · {models.total_size(size)/1e9:.2f} GB · "
+             f"{'已下载' if models.installed(size) else '未下载或不完整'}", size)
+            for size in models.BUNDLES]
+
+
+def _wemm_cli(argv) -> None:
+    from app.video_providers import wemm_models as models
+
+    parser = argparse.ArgumentParser(prog="videonote wemm")
+    actions = parser.add_subparsers(dest="action", required=True)
+    actions.add_parser("list", help="查看 GGUF 规格与本机运行程序状态")
+    for action in ("download", "verify", "use"):
+        cmd = actions.add_parser(action)
+        cmd.add_argument("size", type=str.upper, choices=list(models.BUNDLES))
+        if action != "download":
+            cmd.add_argument("--directory", default="", help="已有三份 GGUF 文件的目录")
+    args = parser.parse_args(argv)
+    try:
+        if args.action == "list":
+            print(f"wemm-native  {'已找到' if models.runner() else '未找到，请先安装官方运行程序'}", file=sys.stdout)
+            cfg = get_app_config()
+            for label, size in _wemm_choices():
+                print(label, file=sys.stdout)
+            if cfg.get("video_deployment") == "native":
+                print(f"已选 {cfg.get('video_native_model')} · {cfg.get('video_native_dir') or '内置下载目录'}", file=sys.stdout)
+        elif args.action == "download":
+            print(f"下载并验证约 {models.total_size(args.size)/1e9:.2f} GB", file=sys.stdout)
+            print(models.download(args.size), file=sys.stdout)
+        else:
+            if not models.installed(args.size, args.directory, verify=True):
+                parser.error("权重缺失或校验失败，请先使用 videonote wemm download 或指定匹配目录")
+            if args.action == "use":
+                if not models.runner():
+                    parser.error("未找到 wemm-native，请添加到 PATH 或设置 VIDEONOTE_WEMM_RUNNER")
+                directory = str(models.model_dir(args.size, args.directory)) if args.directory else ""
+                update_app_config({"video_deployment":"native", "video_native_model":args.size,
+                                   "video_native_dir":directory})
+                print(f"已切换至本地 WeMM-Video-{args.size}", file=sys.stdout)
+            else:
+                print("三份权重 SHA-256 校验通过", file=sys.stdout)
+    except (OSError, ValueError, RuntimeError) as exc:
+        parser.error(str(exc))
+
+
+def _wizard_native(inq, cfg, select):
+    from app.video_providers import VideoSettings
+    from app.video_providers import wemm_models as models
+
+    if not models.runner():
+        raise ValueError("未找到 wemm-native。官方提供 Linux CPU/CUDA 构建说明，请先安装并加入 PATH，"
+                         "或设置 VIDEONOTE_WEMM_RUNNER。仅下载权重可用 videonote wemm download 2B")
+    size = select("选择本地 GGUF 权重（显示三份文件的总大小）", _wemm_choices(), cfg.get("video_native_model", "2B"))
+    previous = cfg.get("video_native_dir", "") if cfg.get("video_native_model") == size else ""
+    folder = inq.text(message="已下载的权重目录（留空使用内置下载目录）",
+                      default=previous, keybindings=_KB).execute().strip()
+    if folder:
+        folder = str(models.model_dir(size, folder))
+    print("正在核对权重版本及 SHA-256…", file=sys.stdout)
+    if not models.installed(size, folder, verify=True):
+        if folder:
+            raise ValueError("指定目录中的权重不完整或与固定版本不匹配，原文件未改动")
+        if not inq.confirm(message=f"从腾讯 Hugging Face 仓库下载或修复 {size}（全量约 {models.total_size(size)/1e9:.2f} GB）？",
+                           default=False, keybindings=_KB).execute():
+            return None
+        models.download(size)
+    return VideoSettings("native", "gguf", model=size, weights_dir=folder)
+
+
+def _wizard_video(inq) -> None:
+    """Keep local and remote credentials separate, and switch the profile atomically."""
+    from app.video_providers import VideoSettings
+
+    cfg = get_app_config()
+
+    def select(label, choices, default):
+        return inq.select(message=label, choices=[{"name": n, "value": v} for n, v in choices],
+                          default=default, keybindings=_KB).execute()
+
+    mode = select("默认素材策略", [("自动判断", "auto"), ("只读字幕或缓存文字", "speed"),
+                              ("质量优先，获取音视频", "quality")], cfg.get("media_mode", "auto"))
+    deployment = select("视频理解引擎", [("本地抽帧拼图", "grid"), ("本机 HTTP 服务", "local"),
+                                   ("通用 API / 中转站（地址 + API Key + 模型）", "remote"),
+                                   ("WeMM 本地 GGUF 权重（需 wemm-native）", "native"),
+                                   ("Google Gemini API（在线）", "gemini")], cfg.get("video_deployment", "grid"))
+    values = {"media_mode": mode, "video_deployment": deployment, "video_understanding": False}
+    try:
+        if deployment == "native":
+            settings = _wizard_native(inq, cfg, select)
+            if settings is None:
+                return
+            values.update(video_native_model=settings.model, video_native_dir=settings.weights_dir)
+        elif deployment == "gemini":
+            from videonote_mcp.video_config import GEMINI_DEFAULT
+
+            model = inq.text(message="Gemini 视频模型 ID", default=cfg.get("video_gemini_model", GEMINI_DEFAULT),
+                             keybindings=_KB).execute().strip()
+            key = inq.secret(message="Google Gemini API Key（留空保留原密钥）", keybindings=_KB).execute().strip()
+            key = key or cfg.get("video_gemini_api_key", "")
+            settings = VideoSettings("gemini", "generateContent", model=model, api_key=key)
+            values.update(video_gemini_model=model, video_gemini_api_key=key)
+        elif deployment != "grid":
+            prefix = f"video_{deployment}_"
+            from app.video_providers.gateway import Gateway, normalize_url
+
+            protocol = select("API 协议", [
+                ("自动 · Chat / Responses，抽帧 + 字幕", "auto"),
+                ("Chat Completions · 抽帧 + 字幕", "frames"),
+                ("Responses · 抽帧 + 字幕", "responses"),
+                ("Chat Completions · 仅字幕", "text"),
+                ("Responses · 仅字幕", "responses_text"),
+                ("Chat Completions · 原生视频 video_url", "video_url"),
+                ("WeMM · video_url.use_audio", "wemm")],
+                cfg.get(prefix + "protocol", "auto"))
+            default = "http://127.0.0.1:8000/v1" if deployment == "local" else ""
+            url = inq.text(message="API 地址（站点根地址自动补 /v1，无凭证）",
+                           default=cfg.get(prefix + "base_url", default), keybindings=_KB).execute().strip()
+            url = normalize_url(url)
+            same = url == cfg.get(prefix + "base_url")
+            key = inq.secret(message="API Key（留空保留同地址的密钥，输入 - 清除）",
+                             keybindings=_KB).execute().strip()
+            key = "" if key == "-" else key or (cfg.get(prefix + "api_key", "") if same else "")
+            model = None
+            if protocol not in ("wemm", "video_url") and inq.confirm(
+                message="用此地址和密钥读取 /models 供选择？也可手填任意模型 ID",
+                default=True, keybindings=_KB,
+            ).execute():
+                options = Gateway(VideoSettings(deployment,protocol,url,"list",key)).models()
+                if options:
+                    current_model = cfg.get(prefix + "model") if same else None
+                    model = select("选择模型（列表不代表支持图片）",
+                                   [(name,name) for name in options]+[("手动输入模型 ID","")],
+                                   current_model if current_model in options else options[0])
+                else:
+                    print("未取得模型列表，请检查密钥或手动填写模型 ID。", file=sys.stdout)
+            if not model:
+                model = inq.text(message="模型 ID（支持中转站别名）", default=cfg.get(prefix + "model", "") if same else "",
+                                 keybindings=_KB).execute().strip()
+            settings = VideoSettings(deployment, protocol, url, model, key)
+            values.update({prefix + k: getattr(settings, k) for k in ("base_url", "model", "protocol", "api_key")})
+        if deployment != "grid":
+            sent = "字幕或转写和问题" if settings.text_only else (
+                "抽取的画面、对应字幕和问题" if settings.gateway else "视频片段和问题（含可用原声）")
+            if deployment in ("remote", "gemini") and not inq.confirm(
+                message=f"允许将{sent}发送到此服务？含本地文件，质量模式会覆盖全片",
+                default=False, keybindings=_KB,
+            ).execute():
+                return
+            if inq.confirm(message="用合成素材测试所选协议？可能消耗 API 额度", default=False, keybindings=_KB).execute():
+                from app.services.video_analysis import test_connection
+
+                detected = test_connection(settings)
+                if settings.protocol == "auto" and detected in ("text", "responses_text"):
+                    if not inq.confirm(message="此通道拒绝图片，文字请求成功。保存为仅字幕模式？",
+                                       default=True, keybindings=_KB).execute():
+                        return
+                    values[f"video_{deployment}_protocol"] = detected
+                elif settings.protocol == "auto" and detected == "responses":
+                    # Reuse the verified endpoint instead of first hitting an unsupported one on each task.
+                    values[f"video_{deployment}_protocol"] = "responses"
+                print(f"✓ 接口测试通过（{detected or settings.protocol}）", file=sys.stdout)
+        current = resolve_int_config("video_interval", "VIDEONOTE_VIDEO_INTERVAL", 6)
+        interval = inq.text(message="拼图抽帧间隔（秒）", default=str(current), keybindings=_KB).execute()
+        values["video_interval"] = max(1, int(interval or current))
+    except (ValueError, RuntimeError, OSError) as exc:
+        print(f"配置未保存，{exc}", file=sys.stdout)
+        return
+    update_app_config(values)
+    print(f"✓ 已保存视频配置 {mode} / {deployment}", file=sys.stdout)
+
+
 def _wizard_other(inq) -> None:
     try:
         while True:
             notes_dir = get_app_config().get("notes_dir") or os.environ.get("VIDEONOTE_NOTES_DIR") or "默认 note_results/{task_id}/"
-            vu_on = bool(get_app_config().get("video_understanding", False))
+            video_config = get_app_config()
+            vu_mode = video_config.get("media_mode", "auto")
+            vu_deployment = video_config.get("video_deployment", "grid")
             vu_int = resolve_int_config("video_interval", "VIDEONOTE_VIDEO_INTERVAL", 6)
             cm_on = bool(get_app_config().get("include_comments", False))
             cm_lim = resolve_int_config("comments_limit", "VIDEONOTE_COMMENTS_LIMIT", 20)
@@ -861,7 +1037,7 @@ def _wizard_other(inq) -> None:
                 choices=[
                     {"name": f"MLLM供应商（{_llm_status_text()}）", "value": "llm"},
                     {"name": f"默认笔记位置（{notes_dir}）", "value": "notes"},
-                    {"name": f"视频理解默认（{'开' if vu_on else '关'} / {vu_int}s）", "value": "video"},
+                    {"name": f"视频理解与素材策略（{vu_mode} / {vu_deployment} / {vu_int}s）", "value": "video"},
                     {"name": f"评论/弹幕整合默认（{'开' if cm_on else '关'} / {cm_lim}条）", "value": "comments"},
                     {"name": f"笔记默认（风格 {st_style} / 截图 {'开' if ss_on else '关'} / AGENT直接写 {'开' if ad_on else '关'}）", "value": "note-default"},
                     {"name": f"导出格式默认（生成后自动导出：{_format_list_display(get_app_config().get('default_export_formats'))}）", "value": "export-default"},
@@ -881,22 +1057,7 @@ def _wizard_other(inq) -> None:
                     set_app_config("notes_dir", new_dir)
                     print(f"{_GREEN}✓ 已保存默认笔记位置：{new_dir}{_RESET}", file=sys.stdout)
             elif pick == "video":
-                _show_header("视频理解默认")
-                print(f"{_DIM}视频理解把画面按间隔抽帧发给多模态 LLM（需 qwen-vl / gpt-4o 等；会下载整个视频、比纯转写慢）。{_RESET}", file=sys.stdout)
-                cur_on = bool(get_app_config().get("video_understanding", False))
-                cur_int = resolve_int_config("video_interval", "VIDEONOTE_VIDEO_INTERVAL", 6)
-                on = inq.confirm(message="默认开启视频理解？", default=cur_on, keybindings=_KB).execute()
-                set_app_config("video_understanding", bool(on))
-                iv = inq.text(message=f"帧间隔秒数（当前 {cur_int}，默认 6）", keybindings=_KB).execute()
-                if iv:
-                    try:
-                        iv = max(1, int(iv))
-                    except ValueError:
-                        iv = 6
-                    set_app_config("video_interval", iv)
-                else:
-                    iv = cur_int
-                print(f"{_GREEN}✓ 已保存视频理解默认：{'开' if on else '关'} / {iv}s{_RESET}", file=sys.stdout)
+                _wizard_video(inq)
             elif pick == "comments":
                 _show_header("评论/弹幕整合默认")
                 print(f"{_DIM}把弹幕+评论区观点整合进笔记（需 B 站 SESSDATA；没配则评论拿不到，任务不阻断）。{_RESET}", file=sys.stdout)
@@ -2865,10 +3026,12 @@ def _export_cli(argv) -> None:
 
 def main() -> None:
     """入口：providers / setup / transcriber / login / export 走轻量 CLI；**无参数**时才是 MCP server（stdio）。"""
-    known = ("providers", "setup", "transcriber", "login", "export", "proxy", "cookie")
+    known = ("wemm", "providers", "setup", "transcriber", "login", "export", "proxy", "cookie")
     if len(sys.argv) > 1 and sys.argv[1] in known:
         cmd = sys.argv[1]
-        if cmd == "providers":
+        if cmd == "wemm":
+            _wemm_cli(sys.argv[2:])
+        elif cmd == "providers":
             _providers_cli(sys.argv[2:])
         elif cmd == "setup":
             _setup_cli()

@@ -1,4 +1,4 @@
-"""隔离 stdio 冒烟：源码/wheel，验证 10 工具、预检、转写导出与模板；不下载视频/模型。"""
+"""隔离 stdio 冒烟：源码/wheel，验证 11 工具、预检、转写导出与模板；不下载视频/模型。"""
 import argparse
 import asyncio
 import hashlib
@@ -15,7 +15,7 @@ from mcp.client.stdio import stdio_client
 
 EXPECTED = sorted([
     "batch_generate_notes", "cleanup", "generate_note", "get_config", "health_check",
-    "inspect_video", "list_tasks", "prepare_note_material", "process_media", "task",
+    "inspect_video", "inspect_video_segment", "list_tasks", "prepare_note_material", "process_media", "task",
 ])
 REPOSITORY = "https://github.com/HuangYincan/VideoNote-MCP"
 
@@ -88,6 +88,9 @@ async def smoke(package_root: Path, data: Path):
             assert "health_check" in init.instructions and "process_media" in init.instructions
             tools = await session.list_tools()
             assert sorted(t.name for t in tools.tools) == EXPECTED
+            for name in ("prepare_note_material", "generate_note", "batch_generate_notes"):
+                fields = next(t for t in tools.tools if t.name == name).inputSchema["properties"]
+                assert "media_mode" in fields and "intent" in fields and "api_key" not in fields
             process = next(t for t in tools.tools if t.name == "process_media")
             assert "template" in process.inputSchema["properties"]["action"]["enum"]
             task_tool = next(t for t in tools.tools if t.name == "task")
@@ -129,7 +132,7 @@ async def smoke(package_root: Path, data: Path):
                 "action": "template", "template_id": "latex-math-note", "template_file": "../../config.json",
             })
             assert traversal.isError
-    print("stdio OK: metadata, 10 tools, local inspection, transcript fallback/export, resources, 3 offline templates (licenses verified), path rejection")
+    print("stdio OK: metadata, 11 tools, local inspection, transcript fallback/export, resources, 3 offline templates (licenses verified), path rejection")
 
 
 def main():

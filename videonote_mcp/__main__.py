@@ -19,7 +19,7 @@ def main() -> None:
 
         raise SystemExit(runtime(sys.argv[2:]))
     if len(sys.argv) > 1 and sys.argv[1] in ("-h", "--help"):
-        print("VideoNote: install | setup | transcriber | login | providers | proxy | cookie | export")
+        print("VideoNote: install | setup | transcriber | wemm | login | providers | proxy | cookie | export")
         print("Run without arguments to serve MCP over stdio.")
         return
     from videonote_mcp.cli import main as cli

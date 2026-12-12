@@ -45,7 +45,8 @@
 
 冻结清单（本仓库已改语义，覆盖上游同名文件时必须人工合并）：
 
-- `app/services/note.py`（任务文件夹、`IMAGE_OUTPUT_DIR`、material_only、便携笔记）
+- `app/video_providers/`、`app/services/media_plan.py`、`app/services/video_analysis.py` 为本仓库新增，分别负责本地与远程适配、取材决策和分段分析。同步时保留 `app/models/notes_model.py` 的决策与分析字段、`audio_model.py` 的可空音频路径，以及 `pipeline.py` 将画面信息与转写分离的约定。
+- `app/services/note.py`（自适应取材、音视频缓存独立校验、任务文件夹、`IMAGE_OUTPUT_DIR`、material_only、便携笔记）
 - `app/services/provider.py` / `app/db/video_task_dao.py` / `app/db/models/video_tasks.py`
 - `app/services/transcriber_config_manager.py` / `app/utils/model_status.py` / `app/utils/path_helper.py` / `app/utils/logger.py`
 - `app/db/engine.py`（2026-08-25 #140 复扫 A3：SQLite 数据文件在 connect 事件 chmod 0600——上游无此安全收紧，同步时需人工合并）

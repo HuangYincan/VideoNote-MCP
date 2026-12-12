@@ -50,6 +50,12 @@ Choose your client and transcription setup, then restart the client or reconnect
 - **Audio / recordings:** MP3, WAV, M4A, FLAC and other files for podcasts, lectures and meetings; multiple recordings can be merged before transcription.
 - **Subtitles / transcripts:** SRT, VTT, JSON transcript results or text such as TXT. Provide a file or paste the content for the conversation assistant to organize directly into notes, without transcribing again.
 
+## Adaptive video analysis
+
+The default `auto` mode checks captions, intent and visual cues before fetching video. Use `media_mode="speed"` for available text only or `media_mode="quality"` for full video processing. Review up to 60 seconds with `inspect_video_segment(task_id, start, end, question)`. Poll the new task ID for results.
+
+In `videonote setup`, open section ④ and select local frame grids (default), native WeMM GGUF weights, the Google Gemini API, a loopback server, or a remote HTTPS server. Run `videonote wemm list` to check model files and the required `wemm-native` executable. For a compatible gateway, enter its API base URL and key, then select a model or type a custom ID. Chat Completions and Responses support sampled images with captions or text only. Native MP4 upload requires an explicit video protocol. [Configuration guide (Chinese)](docs/04-使用手册.md#视频理解与素材策略).
+
 ## Export Formats
 
 - **Subtitles:** SRT, VTT and JSON for preserving timestamps or importing into other tools.
