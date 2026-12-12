@@ -252,7 +252,7 @@ def setup_environment() -> Path:
 _APP_CONFIG_LOCK = threading.Lock()
 
 # app_config 里需要落盘加密的敏感字段（docs/05 #29）
-_SENSITIVE_CONFIG_KEYS = ("hf_token",)
+_SENSITIVE_CONFIG_KEYS = ("hf_token", "video_local_api_key", "video_remote_api_key", "video_gemini_api_key")
 
 
 def get_app_config() -> dict:
@@ -315,9 +315,14 @@ def set_app_config(key: str, value) -> None:
     丢更新（各自读旧值再写回）。原子写（tmp+replace）保证文件不损坏，不保证
     跨进程合并。CLI 与 MCP server 是独立进程，不要在两端同时改同一 app_config。
     """
+    update_app_config({key: value})
+
+
+def update_app_config(values: dict) -> None:
+    """Commit related endpoint and credential changes together."""
     with _APP_CONFIG_LOCK:
         cfg = get_app_config()
-        cfg[key] = value
+        cfg.update(values)
         _write_app_config(cfg)
 
 

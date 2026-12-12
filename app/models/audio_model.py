@@ -6,7 +6,7 @@ _SAFE_RAW_INFO_FIELDS = ("tags", "extractor", "ext")
 
 @dataclass
 class AudioDownloadResult:
-    file_path: str               # 本地音频路径
+    file_path: Optional[str]     # 仅有字幕或无声视频时可为空
     title: str                   # 视频标题
     duration: float              # 视频时长（秒）
     cover_url: Optional[str]     # 视频封面图

@@ -8,6 +8,8 @@ MANUAL_PATH = "docs/04-使用手册.md"
 SERVER_INSTRUCTIONS = f"""VideoNote-MCP：视频转写与笔记，官方仓库 {REPOSITORY_URL}。无需安装 Skills。
 首次使用或异常时先 health_check、get_config，按 checks[].next_steps 处理；默认当前 Agent 写笔记，
 不因未配置 LLM key 阻塞：inspect_video → prepare_note_material → task 轮询 → 读取转写/帧写笔记。
+素材策略 media_mode 默认 auto，intent 传任务目标。用户只要字幕用 speed，要求完整音视频用 quality。
+检查 media_decision 与 visual_analysis 的覆盖范围。需核对局部画面可用 inspect_video_segment，再轮询新任务。
 写完笔记后必须根据内容拟定简短、具体的语义任务名（优先采用笔记标题，如「Transformer 自注意力机制讲解」），
 调用 task(task_id, action='rename', title='语义任务名') 回写名称后再交付。名称需描述主题，避免只用 ID、平台名或「视频笔记」；
 task_id 是稳定标识，名称存入 title 并显示在任务列表与详情；不额外调用后备 LLM 起名。
