@@ -93,15 +93,21 @@ def verify(dist: Path, tag: str | None = None) -> None:
                 f"{stem}.dist-info",
             ):
                 raise ValueError(f"Unexpected wheel entry: {entry}")
-        missing = (required - set(names)) | (
-            (required | {"LICENSE", "pyproject.toml", "tools/wemm/build.py"}) - members
-        )
+        source_only = {
+            "LICENSE",
+            "pyproject.toml",
+            "tools/release-constraints.txt",
+            "tools/wemm/build.py",
+            "tools/wemm/probe.cpp",
+            "tools/wemm/videonote.cmake",
+        }
+        missing = (required - set(names)) | ((required | source_only) - members)
         if missing:
             raise ValueError(f"Missing packaged files: {sorted(missing)}")
-        for entry in sorted(required):
+        for entry in sorted(required | source_only):
             expected = (ROOT / entry).read_bytes()
             if (
-                archive.read(entry) != expected
+                (entry in required and archive.read(entry) != expected)
                 or sdist.extractfile(f"{stem}/{entry}").read() != expected
             ):
                 raise ValueError(f"Packaged file differs from checkout: {entry}")
@@ -119,7 +125,8 @@ def verify(dist: Path, tag: str | None = None) -> None:
         ):
             raise ValueError("Wheel license mismatch")
         print(
-            f"Verified {stem}: {len(names)} wheel entries, {len(members)} source files, {len(required)} matching files"
+            f"Verified {stem}: {len(names)} wheel entries, {len(members)} source files, "
+            f"{len(required)} matching files, {len(source_only)} source-only checks"
         )
     for path in (wheel, source):
         print(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}")

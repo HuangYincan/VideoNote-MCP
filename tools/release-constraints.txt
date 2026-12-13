@@ -1,0 +1,2 @@
+# Use one metadata generator for local verification, CI and release builds.
+hatchling==1.33.0

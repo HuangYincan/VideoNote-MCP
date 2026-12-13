@@ -69,7 +69,7 @@ jobs:
       - name: Build and inspect both distributions
         run: |
           uv lock --check
-          uv build --no-sources
+          uv build --no-sources --build-constraints tools/release-constraints.txt
           uv run --frozen --python 3.12 python tests/verify_distribution.py --tag "$GITHUB_REF_NAME"
       # Resolve wheel dependencies as an end user would, outside the source project.
       - name: Exercise the built wheel over MCP stdio

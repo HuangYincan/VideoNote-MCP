@@ -37,7 +37,7 @@ jobs:
         run: uv run python tests/mcp_stdio_smoke.py
       - name: Build and verify standalone wheel
         run: |
-          uv build --no-sources
+          uv build --no-sources --build-constraints tools/release-constraints.txt
           uv run --frozen python tests/verify_distribution.py
           uv run python tests/mcp_stdio_smoke.py --wheel dist/videonote-*.whl
       - name: CLI smoke
