@@ -207,6 +207,21 @@ class InspectCookieInjectionTest(unittest.TestCase):
         self.assertEqual(captured["opts"]["http_headers"], {"Cookie": "SESSDATA=abc"})
         self.assertNotIn("cookiefile", captured["opts"])  # 不再依赖 Netscape 临时文件
 
+    def test_youtube_preflight_respects_browser_preference_only_on_youtube(self):
+        captured, ydl_cls = self._capture_opts({"id": "c0000000000", "title": "t"})
+        with mock.patch("yt_dlp.YoutubeDL", ydl_cls), mock.patch(
+            "app.services.cookie_manager.CookieConfigManager.get_browser", return_value="chrome"
+        ), mock.patch(
+            "app.services.cookie_manager.CookieConfigManager.get", return_value="SID=ignored"
+        ):
+            out = inspect_mod.inspect_video("https://youtu.be/c0000000000")
+            self.assertTrue(out["ok"])
+            self.assertEqual(captured["opts"]["cookiesfrombrowser"], ("chrome",))
+            self.assertNotIn("http_headers", captured["opts"])
+            inspect_mod.inspect_video("https://example.com/video", platform="youtube")
+            self.assertNotIn("cookiesfrombrowser", captured["opts"])
+            self.assertNotIn("http_headers", captured["opts"])
+
     def test_no_cookie_no_http_headers(self):
         captured, ydl_cls = self._capture_opts(
             {"id": "c0000000001", "title": "t", "webpage_url": "https://www.youtube.com/watch?v=c0000000001"}

@@ -10,7 +10,7 @@ import math
 from typing import List, Optional
 from urllib.parse import parse_qs, urlparse
 
-from app.downloaders.common import public_get_retry
+from app.downloaders.common import platform_access_message, public_get_retry
 from app.utils.local_paths import LocalPathPolicy, coerce_local_path
 from app.utils.media_source import detect_platform, share_url
 from app.utils.url_safety import (
@@ -62,6 +62,8 @@ def inspect_video(
             return _inspect_bilibili(raw)
         if plat == "douyin":
             return _inspect_douyin(raw)
+        if plat == "kuaishou":
+            return _inspect_kuaishou(raw)
         if plat == "xiaohongshu":
             return _inspect_xiaohongshu(raw)
         if plat == "local":
@@ -95,7 +97,7 @@ def inspect_video(
             }
         return _inspect_ytdlp(raw, plat)
     except Exception as exc:  # noqa: BLE001
-        safe_error = sanitize_error_text(exc)
+        safe_error = platform_access_message(plat, exc) or sanitize_error_text(exc)
         logger.warning("inspect_video 失败: %s", safe_error)
         return {"ok": False, "platform": plat, "error": safe_error}
 
@@ -221,6 +223,37 @@ def _inspect_douyin(url: str) -> dict:
     }
 
 
+def _inspect_kuaishou(url: str) -> dict:
+    """Use the same detail lookup as the clip downloader. Never return signed CDN URLs."""
+    from app.downloaders.kuaishou_downloader import (
+        KuaiShou,
+        KuaiShouDownloader,
+        duration_seconds,
+    )
+
+    photo = KuaiShouDownloader._extract_photo(KuaiShou().run(url))
+    if not photo.get("photoUrl"):
+        raise ValueError("快手没有返回视频地址，请检查分享链接和平台登录状态")
+    video_id = str(photo["id"])
+    title = (photo.get("caption") or "").strip() or "快手视频"
+    return {
+        "ok": True,
+        "platform": "kuaishou",
+        "kind": "single",
+        "title": title,
+        "video_id": video_id,
+        "total": 1,
+        "truncated": False,
+        "entries": [{
+            "p": 1,
+            "title": title,
+            "duration": duration_seconds(photo),
+            "url": f"https://www.kuaishou.com/short-video/{video_id}",
+            "video_id": video_id,
+        }],
+    }
+
+
 def _inspect_xiaohongshu(url: str) -> dict:
     """单条笔记：解析 INITIAL_STATE；图文笔记返回 ok:false。"""
     from app.downloaders.xiaohongshu_auth import XiaohongshuAuth
@@ -292,14 +325,23 @@ def _inspect_ytdlp(url: str, platform: str) -> dict:
     # `generic` 字段、域名绑死 .example.com，yt-dlp 永远不会带上（参考
     # generic_downloader 同款坑）。改 http_headers.Cookie 直接注入，
     # 对目标站点及其 CDN 分片请求统一生效。
-    cookie = ""
+    cookie = browser = None
     try:
         from app.services.cookie_manager import CookieConfigManager
 
-        cookie = CookieConfigManager().get(platform) or ""
+        mgr = CookieConfigManager()
+        if platform == "youtube":
+            if host_matches(url, "youtube.com", "youtu.be"):
+                browser = mgr.get_browser(platform)
+                if not browser:
+                    cookie = mgr.get(platform)
+        elif platform != "tiktok" or host_matches(url, "tiktok.com"):
+            cookie = mgr.get(platform)
     except Exception:
-        cookie = ""
-    if cookie:
+        cookie = browser = None
+    if browser:
+        ydl_opts["cookiesfrombrowser"] = (browser,)
+    elif cookie:
         ydl_opts["http_headers"] = {"Cookie": cookie}
 
     from app.downloaders.common import ytdlp_retry

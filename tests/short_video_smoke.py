@@ -1,7 +1,7 @@
 """Opt-in real MCP check for public short-video shares, using anonymous temp data.
 
-Run with one or more public Douyin or Xiaohongshu share URLs. Each video must
-have sound and be at least ten seconds long. Never confirms a full download.
+Run with one or more public video links. Each video must have sound and be
+at least ten seconds long. Never confirms a full download.
 """
 
 import argparse

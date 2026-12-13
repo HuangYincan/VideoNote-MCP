@@ -318,11 +318,14 @@ def _login_summary():
         return "配置待检查"
     if not isinstance(entries, dict):
         return "配置待检查"
-    count = sum(
-        bool(entry.get("browser") or entry.get("cookie")) if isinstance(entry, dict)
-        else isinstance(entry, str) and bool(entry)
-        for entry in entries.values()
-    )
+    count = 0
+    for platform, entry in entries.items():
+        cookie = entry.get("cookie") if isinstance(entry, dict) else entry
+        browser = entry.get("browser") if isinstance(entry, dict) else None
+        if (isinstance(cookie, str) and cookie.strip()) or (
+            platform in _BROWSER_COOKIE_PLATFORMS and browser in _BROWSERS
+        ):
+            count += 1
     return f"已配置 {count} 个平台" if count else "尚未配置"
 
 
@@ -465,25 +468,20 @@ _COOKIE_LABELS = {
     "xiaohongshu": "小红书",
 }
 _COOKIE_PLATFORMS = ("bilibili", "youtube", "xiaohongshu", "douyin", "kuaishou", "xiaoyuzhou")
-_BROWSER_COOKIE_PLATFORMS = ("youtube", "bilibili", "douyin", "kuaishou")
+# Only the YouTube extractor consumes a saved browser preference.
+_BROWSER_COOKIE_PLATFORMS = ("youtube",)
+_BROWSERS = ("safari", "chrome", "edge", "firefox")
 
 
 def _cookie_status_text(cookie_mgr, platform: str) -> str:
-    """返回 setup 中用于展示的平台登录态，不暴露 Cookie 内容。
-
-    这里展示的是本地是否保存了可用的登录凭证；不会在进入 setup 时发起
-    网络验证，避免向导打开就阻塞或把 Cookie 发往平台。
-    """
-    cookie = cookie_mgr.get(platform) or ""
+    """Show what will be used locally. No network check or account identity is implied."""
+    cookie = (cookie_mgr.get(platform) or "").strip()
     browser = cookie_mgr.get_browser(platform)
-    if browser:
-        detail = f"浏览器 {browser}"
-        if cookie:
-            detail += " + 手动 Cookie"
-        return f"✓ 已登录（{detail}）"
+    if browser in _BROWSERS and platform in _BROWSER_COOKIE_PLATFORMS:
+        return f"已配置 · {browser.capitalize()}"
     if cookie:
-        return "✓ 已登录（手动 Cookie）"
-    return "✗ 未登录"
+        return "已配置"
+    return "需重新配置" if browser else "未配置"
 
 
 def _cookie_platform_name(platform: str) -> str:
@@ -505,7 +503,7 @@ def _wizard_cookies(inq) -> None:
         while True:
             mgr = CookieConfigManager()
             _show_header("平台登录")
-            ui_print(f"{_DIM}仅显示本地凭证状态，未联网验证。{_RESET}", file=sys.stdout)
+            ui_print(f"{_DIM}公开内容可先直接尝试。这里仅显示本地设置，未联网验证。{_RESET}", file=sys.stdout)
             choices = [menu_item(_cookie_platform_name(platform), platform, _cookie_status_text(mgr, platform))
                        for platform in _COOKIE_PLATFORMS]
             choices += [menu_item("自定义平台", "custom"),
@@ -541,11 +539,14 @@ def _save_cookie_manually(inq, platform: str) -> None:
     from app.services.cookie_manager import CookieConfigManager
 
     cookie = inq.secret(message=f"{_cookie_platform_name(platform)} Cookie", keybindings=_KB).execute()
-    if cookie:
-        CookieConfigManager().set(platform, cookie.strip())
-        ui_print(f"{_GREEN}✓ 已保存 {_cookie_platform_name(platform)} 的 Cookie（登录态已记录）{_RESET}", file=sys.stdout)
-    else:
+    if not cookie or not cookie.strip():
         ui_print(f"{_YELLOW}⚠ 未保存（Cookie 为空）{_RESET}", file=sys.stdout)
+        return
+    if platform == "youtube":
+        _test_youtube_source(cookie=cookie.strip(), exit_on_fail=False)
+        return
+    CookieConfigManager().set(platform, cookie.strip(), replace_browser=True)
+    ui_print(f"{_GREEN}✓ 已保存 {_cookie_platform_name(platform)} 的 Cookie{_RESET}", file=sys.stdout)
 
 
 def _wizard_cookie_platform(inq, platform: str) -> None:
@@ -560,7 +561,10 @@ def _wizard_cookie_platform(inq, platform: str) -> None:
             label = _cookie_platform_name(platform)
             status = _cookie_status_text(mgr, platform)
             _show_header(f"平台登录 · {label}")
-            ui_print(f"当前状态：{status}", file=sys.stdout)
+            if status == "需重新配置":
+                ui_print("旧浏览器设置无法用于此平台，请选择下方登录方式。", file=sys.stdout)
+            else:
+                ui_print(f"当前状态：{status}", file=sys.stdout)
             choices = []
             if platform in qr_platforms:
                 choices.append({"name": "扫码登录", "value": "login"})
@@ -590,16 +594,13 @@ def _wizard_cookie_platform(inq, platform: str) -> None:
                 try:
                     browser = inq.select(
                         message="选择浏览器",
-                        choices=[{"name": name, "value": name} for name in ("safari", "chrome", "edge", "firefox")],
+                        choices=[{"name": name.capitalize(), "value": name} for name in _BROWSERS
+                                 if name != "safari" or sys.platform == "darwin"],
                         keybindings=_KB,
                     ).execute()
                 except KeyboardInterrupt:
                     continue
-                if platform == "youtube":
-                    _login_cli(["youtube", "--browser", browser], exit_on_fail=False)
-                else:
-                    mgr.set_browser(platform, browser)
-                    ui_print(f"{_GREEN}✓ 已保存 {label} 的浏览器登录态（{browser}）{_RESET}", file=sys.stdout)
+                _login_cli([platform, "--browser", browser], exit_on_fail=False)
             elif pick == "clear":
                 try:
                     confirmed = inq.confirm(message=f"确认清除 {label} 的登录态？", default=False, keybindings=_KB).execute()
@@ -2214,7 +2215,7 @@ def _cookie_cli(argv) -> None:
     p_set.add_argument("cookie", help="完整 Cookie 字符串")
     p_fb = sub.add_parser("from-browser", help="直接读浏览器登录态（无需手动导出）")
     p_fb.add_argument("platform", choices=_BROWSER_COOKIE_PLATFORMS)
-    p_fb.add_argument("browser", choices=("safari", "chrome", "edge", "firefox"), help="从哪个浏览器读登录态")
+    p_fb.add_argument("browser", choices=_BROWSERS, help="从哪个浏览器读登录态")
     p_clear = sub.add_parser("clear", help="清除某平台的 Cookie 配置")
     p_clear.add_argument("platform", choices=_COOKIE_PLATFORMS)
 
@@ -2230,25 +2231,27 @@ def _cookie_cli(argv) -> None:
         for platform in sorted(data):
             cookie = data[platform]
             browser = mgr.get_browser(platform)
-            if browser:
+            if browser in _BROWSERS and platform in _BROWSER_COOKIE_PLATFORMS:
                 suffix = f" + 手动 cookie（{len(cookie)} 字符）" if cookie else ""
                 print(f"{platform}: 浏览器（{browser}）{suffix}", file=sys.stdout)
             elif cookie:
                 print(f"{platform}: 已配置（{len(cookie)} 字符，不显示明文）", file=sys.stdout)
+            elif browser:
+                print(f"{platform}: 旧浏览器设置未生效，请在「平台登录」中重新配置", file=sys.stdout)
     elif opts.cmd == "set":
         mgr.set(opts.platform, opts.cookie)
         print(f"✅ 已保存 {opts.platform} 的 Cookie", file=sys.stdout)
     elif opts.cmd == "from-browser":
         mgr.set_browser(opts.platform, opts.browser)
         print(f"✅ {opts.platform} 将直接读取 {opts.browser} 的登录态", file=sys.stdout)
-        print("  （yt-dlp cookiesfrombrowser；读取失败时自动降级匿名）", file=sys.stdout)
+        print(f"  可用 videonote login youtube --browser {opts.browser} 测试访问。", file=sys.stdout)
     elif opts.cmd == "clear":
         mgr.delete(opts.platform)
         print(f"✅ 已清除 {opts.platform} 的 Cookie 配置", file=sys.stdout)
 
 
 def _verify_youtube_login(browser=None, cookie=None) -> str:
-    """用 yt-dlp 实测 YouTube 登录态：能取到元数据即视为有效（返回空串=成功，否则错误信息）。
+    """用 yt-dlp 实测 YouTube 公开视频访问，不推断用户身份或私人视频权限。
 
     走与下载器相同的代理/浏览器 headers 路径；网络问题（如代理未配）会误报，
     错误信息里说明可能性，由调用方提示用户区分。
@@ -2265,10 +2268,9 @@ def _verify_youtube_login(browser=None, cookie=None) -> str:
     )
 
     opts: dict = {"quiet": True, "no_warnings": True, "skip_download": True, "socket_timeout": 25}
-    if active_dashboard():
-        # yt-dlp can still print errors in quiet mode. The caller displays the result.
-        opts["logger"] = logging.Logger("videonote.youtube.login")
-        opts["logger"].addHandler(logging.NullHandler())
+    # yt-dlp can still print unfiltered errors in quiet mode.
+    opts["logger"] = logging.Logger("videonote.youtube.login")
+    opts["logger"].addHandler(logging.NullHandler())
     cookiefile = None
     if browser:
         opts["cookiesfrombrowser"] = (browser,)
@@ -2285,8 +2287,13 @@ def _verify_youtube_login(browser=None, cookie=None) -> str:
         if not info:
             return "未能取得视频信息"
         return ""
-    except Exception as e:  # noqa: BLE001 —— 上报 yt-dlp 原始错误，由调用方解读
-        return f"{type(e).__name__}: {str(e)[:200]}"
+    except Exception as e:  # noqa: BLE001
+        reason = str(e)
+        if cookie:
+            for pair in cookie.split(";"):
+                if value := pair.partition("=")[2].strip():
+                    reason = reason.replace(value, "<redacted>")
+        return f"{type(e).__name__}: {sanitize_error_text(reason)[:200]}"
     finally:
         if cookiefile:
             try:
@@ -2297,6 +2304,44 @@ def _verify_youtube_login(browser=None, cookie=None) -> str:
                 pass
 
 
+def _test_youtube_source(*, browser=None, cookie=None, exit_on_fail=True):
+    """Test public metadata access before switching the source. Keep failures on screen."""
+    from app.services.cookie_manager import CookieConfigManager
+
+    verified = False
+    source = browser.capitalize() if browser else "手动 Cookie"
+
+    def check():
+        nonlocal verified
+        if not browser and (not cookie or not any(
+            part.partition("=")[0].strip() and part.partition("=")[2].strip()
+            for part in cookie.split(";")
+        )):
+            return CheckResult("✗ 验证失败", "请输入完整的 Cookie。原设置已保留。")
+        err = _verify_youtube_login(browser=browser, cookie=cookie)
+        if err:
+            reason = sanitize_error_text(err)
+            if cookie:
+                reason = reason.replace(cookie, "<redacted>")
+            return CheckResult("✗ 验证失败", f"原设置已保留。{reason}")
+        mgr = CookieConfigManager()
+        if browser:
+            mgr.set_browser("youtube", browser)
+        else:
+            mgr.set("youtube", cookie, replace_browser=True)
+        verified = True
+        return CheckResult("✓ 访问测试通过", f"已保存 {source} 设置，可读取公开视频信息。")
+
+    result = run_check(
+        "访问测试", "正在读取 YouTube 公开视频信息…", check,
+        detail=f"使用 {source}，通过后再保存。"
+    )
+    if result:
+        ui_print(result, file=sys.stdout)
+    if not verified and exit_on_fail:
+        sys.exit(1)
+
+
 def _login_youtube(args, exit_on_fail: bool = True) -> None:
     """`videonote login youtube`：配置并验证 YouTube 登录态。
 
@@ -2304,26 +2349,11 @@ def _login_youtube(args, exit_on_fail: bool = True) -> None:
     cookiesfrombrowser）并**实测验证**；不带则引导手动粘贴完整 Cookie 字符串。
     """
     parser = argparse.ArgumentParser(prog="videonote login youtube")
-    parser.add_argument("--browser", choices=("safari", "chrome", "edge", "firefox"), help="从哪个浏览器读登录态（推荐）")
+    parser.add_argument("--browser", choices=_BROWSERS, help="从哪个浏览器读登录态（推荐）")
     opts = parser.parse_args(args)
 
-    from app.services.cookie_manager import CookieConfigManager
-
-    mgr = CookieConfigManager()
     if opts.browser:
-        mgr.set_browser("youtube", opts.browser)
-        err = run_with_status(f"正在验证 {opts.browser} 的 YouTube 登录态…",
-                              lambda: _verify_youtube_login(browser=opts.browser))
-        if not err:
-            ui_print(f"{_GREEN}✓ YouTube 登录态有效，已保存{_RESET}", file=sys.stdout)
-            return
-        ui_print(f"{_RED}✗ 验证失败: {sanitize_error_text(err)}（已保存浏览器设置）{_RESET}", file=sys.stdout)
-        if active_dashboard():
-            return
-        print("  可能原因：浏览器未登录 YouTube / 浏览器 cookie 读取受限（Safari 需解锁）", file=sys.stdout)
-        print("  / 网络不通（检查 `videonote proxy list`）。也可改用 `videonote cookie set youtube '...'` 手动粘贴。", file=sys.stdout)
-        if exit_on_fail:
-            sys.exit(1)
+        _test_youtube_source(browser=opts.browser, exit_on_fail=exit_on_fail)
         return
 
     # 交互引导：手动粘贴完整 Cookie 字符串
@@ -2340,16 +2370,10 @@ def _login_youtube(args, exit_on_fail: bool = True) -> None:
             sys.exit(1)
         return
     cookie = inq.secret(message="YouTube Cookie 字符串（留空取消）", keybindings=_KB).execute()
-    if not cookie:
+    if not cookie or not cookie.strip():
         print("已取消", file=sys.stdout)
         return
-    mgr.set("youtube", cookie)
-    print("已保存，正在实测验证（需要网络）…", file=sys.stdout)
-    err = _verify_youtube_login(cookie=cookie)
-    if not err:
-        print(f"{_GREEN}✓ YouTube 登录态有效{_RESET}", file=sys.stdout)
-    else:
-        print(f"{_YELLOW}⚠ 验证失败: {err}（配置已保存，下载时若仍失败可重试）{_RESET}", file=sys.stdout)
+    _test_youtube_source(cookie=cookie.strip(), exit_on_fail=exit_on_fail)
 
 
 _XIAOYUZHOU_WEB_API = "https://web-api.xiaoyuzhoufm.com"

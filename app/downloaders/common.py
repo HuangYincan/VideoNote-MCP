@@ -15,6 +15,14 @@ from app.utils.url_safety import assert_public_http_url, pin_public_host, public
 logger = get_logger(__name__)
 
 
+def platform_access_message(platform: str, error: Exception) -> Optional[str]:
+    """An explicit access denial during metadata extraction also prevents a full download."""
+    text = str(error).lower()
+    if platform == "tiktok" and "ip address is blocked" in text:
+        return "TikTok 拒绝了当前网络对该作品的访问。请确认你可在官网播放该作品，或提供本地视频。"
+    return None
+
+
 def ytdlp_cancel_hook(cancel_event: Optional[threading.Event]) -> Callable[[dict], None]:
     """构造 yt-dlp progress_hooks：任务被取消时抛 TaskCancelledError。
 

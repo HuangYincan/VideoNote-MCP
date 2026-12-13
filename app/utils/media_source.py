@@ -43,7 +43,7 @@ def share_url(value: str) -> str:
     matches = re.findall(r"""https?://[^\s<>"'`，。！？【】《》]+""", raw, flags=re.I)
     if len(matches) == 1:
         candidate = matches[0].rstrip(".,;!)]}）】")
-        if _match_platform_host(candidate) in ("douyin", "xiaohongshu"):
+        if _match_platform_host(candidate) in ("douyin", "xiaohongshu", "kuaishou", "tiktok"):
             return candidate
     return raw
 

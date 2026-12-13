@@ -698,19 +698,44 @@ def test_dashboard_hides_console_logs_only_until_exit(terminal, monkeypatch):
 def test_escape_in_nested_form_and_submenus_keeps_parent(terminal, monkeypatch):
     pipe, output = terminal
     visited = drive_screens(
-        monkeypatch, pipe, [ENTER, ESC, ESC, RIGHT + ENTER, ESC, ESC]
+        monkeypatch, pipe, [ENTER, ESC, ESC, RIGHT + ENTER, ESC, ESC, ENTER, ESC, ESC]
     )
     with terminal_ui.interactive_ui() as view:
         cli._video_menu(view)
         cli._wizard_cookie_platform(view, "bilibili")
+        cli._wizard_cookie_platform(view, "youtube")
     assert [item[:2] for item in visited] == [
         ("选择设置", 0),
         ("选择辅助模型", 0),
         ("选择设置", 0),
         ("管理 B 站", 0),
-        ("选择浏览器", 0),
+        ("密钥输入", 0),
         ("管理 B 站", 1),
+        ("管理 YouTube", 0),
+        ("选择浏览器", 0),
+        ("管理 YouTube", 0),
     ]
+    assert output.transitions == ["enter", "leave"]
+
+
+@pytest.mark.parametrize("failure", [True, False])
+def test_youtube_browser_check_waits_for_acknowledgement(terminal, monkeypatch, failure):
+    pipe, output = terminal
+    visited = drive_screens(monkeypatch, pipe, [ENTER, ENTER, ESC])
+    completed = dismiss_checks(monkeypatch, pipe, [ESC if failure else ENTER])
+    monkeypatch.setattr(
+        cli,
+        "_verify_youtube_login",
+        lambda **kw: "访问失败 https://example.com/?token=hidden" if failure else "",
+    )
+    with terminal_ui.interactive_ui() as view:
+        cli._wizard_cookie_platform(view, "youtube")
+    (page,) = completed.values()
+    expected = "验证失败" if failure else "访问测试通过"
+    assert expected in page and "平台登录 · YouTube · 访问测试" in page
+    assert "Enter 或 Esc 返回" in page
+    assert "hidden" not in "".join(output.text) and expected not in visited[-1][2]
+    assert ("未配置" if failure else "已配置") in visited[-1][2]
     assert output.transitions == ["enter", "leave"]
 
 

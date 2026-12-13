@@ -10,6 +10,7 @@
     cd <repo>
     .venv/bin/python tests/test_downloader_robustness.py
 """
+import io
 import json
 import os
 import sys
@@ -41,7 +42,7 @@ class KuaiShouFailureTest(unittest.TestCase):
             resp._content = b""
             resp.url = url
             resp.request = request
-            resp.raw = None
+            resp.raw = io.BytesIO(b"")
             resp.headers = requests.structures.CaseInsensitiveDict()
             return resp
 

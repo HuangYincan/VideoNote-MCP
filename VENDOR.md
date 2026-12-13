@@ -139,3 +139,4 @@ git -C /path/to/BiliNote rev-parse HEAD
 - `app/services/segment_intent.py` 与 `segment_locator.py` 处理时间、步骤和题号，证据不足时保留候选。下载层的 `partial.py`、`bilibili_segment.py` 与 `storyboard.py` 处理受限范围读取、分 P 和进度条预览，禁止无确认的整片回退。
 - 抖音和小红书适配器、`douyin_page.py`、`share_cache.py`、`inspect.py` 与 `app/utils/` 的链接规整和脱敏共同支持分享文案、原始短链和短期元数据复用。合并上游变更时保留登录状态隔离与网络访问边界。
 - `app/video_providers/` 为本仓库维护的服务适配层，包括 WeMM 权重和设备探测、视频协议、图文与文字网关。配套的 `tools/wemm/` 是源码构建辅助文件，未捆绑模型权重或原生程序。
+- 快手原生预检、片段读取和下载共用作品编号及秒级时长。仅在固定的快手详情接口使用平台登录信息。短链跳转不携带登录信息，缓存按作品与账号区分。YouTube 预检与片段读取优先使用用户已配置的浏览器来源。

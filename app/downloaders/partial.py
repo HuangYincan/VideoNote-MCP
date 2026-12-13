@@ -9,6 +9,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from app.downloaders.bilibili_segment import PartMismatch, check_media_id
+from app.downloaders.common import platform_access_message
 from app.exceptions.task import TaskCancelledError, check_cancel
 from app.utils.url_safety import PublicOnlySession, assert_public_http_url
 
@@ -139,16 +140,13 @@ def _short_media(platform, url, downloader, cancel_event, proxy):
         )
         duration, text = _seconds(video.get("duration"), 1000), detail.get("desc")
     else:
-        from app.downloaders.kuaishou_downloader import KuaiShou
+        from app.downloaders.kuaishou_downloader import KuaiShou, duration_seconds
 
         photo = downloader._extract_photo(KuaiShou().run(url))
         if not photo.get("photoUrl"):
             raise ValueError("快手没有返回视频地址，请检查分享链接和平台登录状态")
         track = Track(photo["photoUrl"], {"Referer": "https://www.kuaishou.com/"})
-        # For ambiguous sub-second metadata defer to the MP4 index.
-        duration = _seconds(photo.get("duration"), 1000)
-        if duration and duration < 1:
-            duration = None
+        duration = duration_seconds(photo)
         text = photo.get("caption")
     check_cancel(cancel_event)
     return Media(
@@ -242,8 +240,10 @@ def resolve_media(url, platform, downloader, cancel_event):
         )
     except (TaskCancelledError, PartialUnavailable, PartMismatch, ValueError):
         raise
-    except Exception:
+    except Exception as exc:
         check_cancel(cancel_event)
+        if message := platform_access_message(platform, exc):
+            raise ValueError(message) from None
         raise PartialUnavailable("平台未提供可定位的 MP4 流，或需要登录") from None
 
 
