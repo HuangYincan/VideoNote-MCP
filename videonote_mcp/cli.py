@@ -18,6 +18,7 @@ from typing import List
 from videonote_mcp.config import (
     get_app_config,
     remove_app_config,
+    resolve_bool_config,
     resolve_default_export_formats,
     resolve_int_config,
     set_app_config,
@@ -29,7 +30,20 @@ from videonote_mcp.task_artifacts import (
     read_transcript,
     validate_task_id,
 )
-from videonote_mcp.terminal_ui import BACK_KEYS, ansi, prompts
+from videonote_mcp.terminal_ui import (
+    BACK_KEYS,
+    CheckResult,
+    Navigate,
+    PlainPrompts,
+    active_dashboard,
+    ansi,
+    interactive_ui,
+    menu_item,
+    prompts,
+    run_check,
+    run_with_status,
+    ui_print,
+)
 
 # 提前初始化运行时环境（数据目录、DB、输出目录）——必须在 import provider_probe / app.*
 # 之前执行。provider_probe 会连累 app.utils.logger（其日志目录依赖 VIDEONOTE_DATA_DIR），
@@ -57,7 +71,7 @@ from app.services.provider import ProviderService
 from app.services.proxy_config_manager import ProxyConfigManager
 from app.services.transcriber_config_manager import TranscriberConfigManager
 from app.utils.local_paths import coerce_local_path
-from app.utils.url_safety import sanitize_url
+from app.utils.url_safety import sanitize_error_text, sanitize_url
 
 init_db()
 seed_default_providers()
@@ -95,12 +109,36 @@ def _ask_secret(prompt: str) -> str:
 
 def _tqdm_bar():
     """构造带统一格式的 tqdm 类（snapshot_download 的 tqdm_class 用）。"""
+    from io import StringIO
+
     from tqdm import tqdm
+
+    view = active_dashboard()
+    activity = view.activity if view else None
 
     class _Bar(tqdm):
         def __init__(self, *a, **k):
+            if activity:
+                k["file"] = StringIO()
             k.setdefault("bar_format", "{l_bar}{bar}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}]")
             super().__init__(*a, **k)
+
+        def display(self, msg=None, pos=None):
+            if not activity:
+                return super().display(msg, pos)
+            # The Hub can run downloads in other threads. Only share numeric progress,
+            # never a raw description (which can include a signed URL).
+            if self.unit == "B":
+                current = f"{self.n / 1e6:.1f} MB"
+                total = f"{self.total / 1e6:.1f} MB" if self.total else ""
+                name = "已传输" if self.desc.startswith("Downloading") else "已写入"
+            else:
+                current, total, name = str(self.n), str(self.total or ""), "文件"
+            detail = f"{name}  {current}"
+            if total:
+                detail += f" / {total}  ·  {min(100, self.n / self.total * 100):.0f}%"
+            activity.detail = detail
+            return True
 
     return _Bar
 
@@ -134,12 +172,12 @@ def _download_whisper(size: str) -> None:
     target = resolve_whisper_model(size)
     model_dir = get_model_dir("whisper")
     if is_local_target(target):
-        print(f"（{target} 为本地路径，无需下载）", file=sys.stdout)
+        ui_print(f"（{target} 为本地路径，无需下载）", file=sys.stdout)
         return
     # 固定 revision（#142 A2）：与运行时加载（whisper._build_model）指向同一快照，
     # 否则 CLI 下 main、运行时下 main 变化快照，cache 内出现两份且加载取到新内容
     revision = resolve_whisper_revision(size)
-    print(f"正在下载 whisper-{size}（{target}）…", file=sys.stdout)
+    ui_print(f"正在下载 whisper-{size}（{target}）…", file=sys.stdout)
 
     def _work() -> None:
         snapshot_download(
@@ -154,7 +192,7 @@ def _download_whisper(size: str) -> None:
             download_root=model_dir,
             revision=revision,
         )
-        print(f"✓ whisper-{size} 下载完成", file=sys.stdout)
+        ui_print(f"✓ whisper-{size} 下载完成", file=sys.stdout)
 
     _with_model_download_state(size, _work)
 
@@ -173,7 +211,7 @@ def _download_mlx_model(size: str) -> None:
     repo_id = MLX_REPO_MAP.get(size)
     if not repo_id:
         raise ValueError(f"未找到 mlx 模型映射: {size}（可选: {', '.join(MLX_REPO_MAP.keys())}）")
-    print(f"正在下载 mlx-whisper-{size}（{repo_id}）…", file=sys.stdout)
+    ui_print(f"正在下载 mlx-whisper-{size}（{repo_id}）…", file=sys.stdout)
 
     def _work() -> None:
         snapshot_download(
@@ -183,7 +221,7 @@ def _download_mlx_model(size: str) -> None:
             local_dir=os.path.join(get_model_dir("mlx-whisper"), repo_id),
             tqdm_class=_tqdm_bar(),
         )
-        print(f"✓ mlx-whisper-{size} 下载完成", file=sys.stdout)
+        ui_print(f"✓ mlx-whisper-{size} 下载完成", file=sys.stdout)
 
     _with_model_download_state(f"mlx-{size}", _work)
 
@@ -216,7 +254,7 @@ def _show_uninstall_option(inq, pick: str, size: str, label: str) -> None:
     """显示模型位置 + 询问是否卸载（已下载 / 下载完成后用）。"""
     model_path = _model_dir(pick, size)
     if model_path and os.path.exists(model_path):
-        print(f"  位置：{model_path}", file=sys.stdout)
+        ui_print(f"  位置：{model_path}", file=sys.stdout)
         if inq.confirm(message="卸载该模型？", default=False, keybindings=_KB).execute():
             import shutil
 
@@ -226,11 +264,11 @@ def _show_uninstall_option(inq, pick: str, size: str, label: str) -> None:
             if pick == "fast-whisper":
                 # 老布局 whisper-{size} 一并清
                 shutil.rmtree(os.path.join(get_model_dir("whisper"), f"whisper-{size}"), ignore_errors=True)
-            print(f"{_YELLOW}已卸载 {label}{_RESET}", file=sys.stdout)
+            ui_print(f"{_YELLOW}已卸载 {label}{_RESET}", file=sys.stdout)
         else:
-            print(f"{_DIM}（保留）{_RESET}", file=sys.stdout)
+            ui_print(f"{_DIM}（保留）{_RESET}", file=sys.stdout)
     else:
-        print(f"{_DIM}（未找到模型目录）{_RESET}", file=sys.stdout)
+        ui_print(f"{_DIM}（未找到模型目录）{_RESET}", file=sys.stdout)
 
 
 # 交互配色（ANSI）
@@ -240,7 +278,7 @@ _GREEN = ansi("success")
 _RED = ansi("error")
 _DIM = ansi("muted")
 _RESET = ansi("reset")
-# 自定义 interrupt 会覆盖默认列表，必须同时保留左键和 Ctrl-C。
+# 方向键只移动焦点或光标，Esc 和 Ctrl-C 负责返回。
 _KB = BACK_KEYS
 
 
@@ -252,54 +290,110 @@ def _show_header(section: str = "") -> None:
     header(f"配置向导 v{__version__}", section)
 
 
-def _setup_cli() -> None:
-    """交互式配置向导：主菜单 + 各配置区，方向键选择、左键返回、随时可反复进入修改。"""
-    inquirer = prompts()
-    if inquirer is None:
-        print("（未安装 InquirerPy，使用纯文本提示；`uv sync` 后可启用方向键/高亮选择）", file=sys.stderr)
-        _setup_cli_fallback()
-        return
-    _show_header()
-    print("    API key 为隐藏输入，不经过 agent 对话。", file=sys.stdout)
+def _setup_cli(argv=None) -> None:
+    parser = argparse.ArgumentParser(prog="videonote setup", description="按项目修改 VideoNote 设置")
+    parser.add_argument("--plain", action="store_true", help="用数字选择菜单，适合不支持方向键的终端")
+    args = parser.parse_args(argv or [])
+    inherited = os.environ.pop("VIDEONOTE_SETUP_INHERIT_SCREEN", "") == "1"
     try:
-        _wizard(inquirer)
+        with interactive_ui(not args.plain) as view:
+            if view and inherited:
+                view.output.inherited = True
+            numeric = args.plain or not sys.stdin.isatty() or os.getenv("TERM") == "dumb"
+            _wizard(view or (None if numeric else prompts()) or PlainPrompts())
     except (EOFError, KeyboardInterrupt):
-        print(f"{_GREEN}✔ 已退出{_RESET}", file=sys.stdout)
+        pass
+    if not inherited:
+        print("已退出设置。", file=sys.stdout)
+
+
+def _login_summary():
+    """Count local cookie and browser settings without creating or repairing the file."""
+    path = Path(os.environ["VIDEONOTE_CONFIG_DIR"]) / "downloader.json"
+    try:
+        entries = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return "尚未配置"
+    except (ValueError, OSError):
+        return "配置待检查"
+    if not isinstance(entries, dict):
+        return "配置待检查"
+    count = sum(
+        bool(entry.get("browser") or entry.get("cookie")) if isinstance(entry, dict)
+        else isinstance(entry, str) and bool(entry)
+        for entry in entries.values()
+    )
+    return f"已配置 {count} 个平台" if count else "尚未配置"
+
+
+def _setup_summary():
+    from videonote_mcp import __version__
+    from videonote_mcp.mcp_clients import clients
+
+    try:
+        available = clients(sys.platform, Path.home(), dict(os.environ))
+        detected = sum(client.installed for client in available)
+        configs = sum(client.detected_by == "config" for client in available)
+        client_status = f"检测到 {detected} 个 Agent" if detected else (
+            f"找到 {configs} 份配置" if configs else "手动添加 Agent")
+    except OSError:
+        client_status = "管理 Agent 接入"
+    cfg = get_app_config()
+    asr = TranscriberConfigManager().get_config()
+    engine = asr["transcriber_type"]
+    speech = dict(_SPEECH_ENGINES).get(engine, engine)
+    if engine in ("fast-whisper", "mlx-whisper"):
+        speech += " · " + asr["whisper_model_size"]
+    style = cfg.get("default_style") or os.getenv("VIDEONOTE_DEFAULT_STYLE") or "detailed"
+    writer = "总结模型" if cfg.get("agent_direct") is False else "当前 Agent"
+    notes = f"{writer} · {_NOTE_STYLES.get(style, style)}"
+    exports = resolve_default_export_formats()
+    if exports:
+        notes += " · " + _format_list_display(exports).upper()
+    return {
+        "agents": client_status,
+        "cookies": _login_summary(),
+        "transcriber": speech,
+        "video": "Agent 优先 · " + _video_status(cfg).split(" / ")[0],
+        "notes": notes,
+        "data": "浏览记录 · 清理空间",
+        "about": f"v{__version__} · 检查更新",
+        "exit": "返回终端",
+    }
 
 
 def _wizard(inq) -> None:
+    from videonote_mcp.client_management import wizard as manage_clients
+
+    sections = {
+        "agents": ("Agent 管理", lambda ui: manage_clients(Path(os.environ["VIDEONOTE_CONFIG_DIR"]), ui),
+                   "选择常用的 Agent，接入或管理 VideoNote。"),
+        "cookies": ("平台登录", _wizard_cookies, "遇到需要登录才能看的视频，在这里登录。"),
+        "transcriber": ("语音转写", _wizard_transcriber, "视频没有字幕时，把说话声转成文字。"),
+        "video": ("视频理解", _video_menu, "想看懂屏幕操作或板书？在这里设置画面分析。"),
+        "notes": ("笔记与导出", _notes_menu, "选择谁来写笔记、写成什么样、保存在哪里。"),
+        "data": ("任务管理", _wizard_data, "查看任务进度、找回笔记或清理临时文件。"),
+        "about": ("关于与更新", _wizard_about, "查看版本、检查更新或打开使用手册。"),
+        "exit": ("退出", None, "已保存的设置会保留，随时可重新打开。"),
+    }
+    choices = [menu_item(label, key, hint=hint) for key, (label, _, hint) in sections.items()]
+    view = active_dashboard()
+    current = "agents"
     while True:
         _show_header()
-        choice = inq.select(
-            message="选择要配置的项目",
-            choices=[
-                {"name": "① Agent 客户端", "value": "agents"},
-                {"name": "② 语音转写引擎", "value": "transcriber"},
-                {"name": "③ 平台登录", "value": "cookies"},
-                {"name": "④ 其他", "value": "other"},
-                {"name": "⑤ 任务管理", "value": "data"},
-                {"name": "⑥ 关于与更新", "value": "about"},
-                {"name": "✔ 完成 / 退出", "value": "exit"},
-            ],
-            default="agents",
-            keybindings=_KB,
-        ).execute()
-        if choice == "agents":
-            from videonote_mcp.client_management import wizard
-
-            wizard(Path(os.environ["VIDEONOTE_CONFIG_DIR"]), inq)
-        elif choice == "transcriber":
-            _wizard_transcriber(inq)
-        elif choice == "cookies":
-            _wizard_cookies(inq)
-        elif choice == "other":
-            _wizard_other(inq)
-        elif choice == "data":
-            _wizard_data(inq)
-        elif choice == "about":
-            _wizard_about(inq)
+        if view:
+            view.nav = tuple(choices)
+            view.summary = _setup_summary()
+        current = inq.select(message="设置", choices=choices, default=current, keybindings=_KB).execute()
+        while current != "exit":
+            if view:
+                view.active = list(sections).index(current)
+            try:
+                sections[current][1](inq)
+                break
+            except Navigate as jump:
+                current = jump.args[0]
         else:
-            print(f"{_GREEN}✔ 配置完成。验证：`videonote providers list`、`videonote transcriber list`{_RESET}", file=sys.stdout)
             return
 
 
@@ -315,41 +409,46 @@ def _wizard_about(inq=None) -> None:
     from videonote_mcp.terminal_ui import field, message
 
     source = source_root() is not None
-    result = "尚未检查；仅选择“检查更新”时联网。"
+    result = "尚未检查。选择「检查更新」后才会联网。"
+    current = "check"
+
+    def check():
+        try:
+            update = check_update()
+        except UpdateCheckError as exc:
+            return CheckResult("✗ 检查失败", str(exc).removeprefix("检查失败："))
+        versions = f"当前版本 v{__version__}  ·  PyPI 最新发布 v{update.latest}"
+        if update.comparison > 0:
+            return CheckResult(f"✓ 发现新版本 v{update.latest}", f"当前版本 v{__version__}。{upgrade}")
+        if update.comparison == 0:
+            return CheckResult("✓ 已是最新版本", f"当前版本 v{__version__} 与 PyPI 发布版本一致。")
+        return CheckResult("✓ 当前版本高于 PyPI 最新发布版本", versions)
+
+    upgrade = ("更新源码请在仓库中运行 git pull --ff-only，再运行 uv sync --frozen。"
+               if source else "升级 / 更新注册：uvx videonote@latest install")
     try:
         while True:
-            _show_header("⑥ 关于与更新")
+            _show_header("关于与更新")
             field("当前 setup 版本", f"v{__version__}")
             field("运行方式", "源码工作区" if source else "安装包")
-            field("项目网址", PROJECT_LINKS["repository"])
-            message("  此版本属于当前 setup；已运行的 MCP 版本请在 Agent 中查看 get_config。", "muted")
-            message(f"  {result}")
-            if source:
-                message("  更新源码：在仓库中 git pull --ff-only，再运行 uv sync --frozen。", "muted")
-            else:
-                message("  升级 / 更新注册：uvx videonote@latest install", "muted")
+            if result:
+                message(f"  {result}")
+            message(f"  {upgrade}", "muted")
+            if not source:
                 message("  默认 @latest 注册在 MCP 重启 / 重连后获取新版；旧固定注册需确认更新一次。", "muted")
-            pick = _task_select(inq, "关于与更新（← 返回）", [
-                {"name": "检查更新（PyPI）", "value": "check"},
-                {"name": "打开项目主页", "value": "repository"},
-                {"name": "打开发行说明", "value": "releases"},
-                {"name": "打开使用手册", "value": "manual"},
-                {"name": "← 返回主菜单", "value": "back"},
-            ])
+            pick = _task_select(inq, "选择操作", [
+                {"name": "检查更新", "value": "check"},
+                {"name": "项目主页", "value": "repository"},
+                {"name": "发行说明", "value": "releases"},
+                {"name": "使用手册", "value": "manual"},
+                {"name": "返回", "value": "back"},
+            ], default=current)
             if pick == "back":
                 return
+            current = pick
             if pick == "check":
-                message("正在检查 PyPI 最新发布版本…")
-                try:
-                    update = check_update()
-                    if update.comparison > 0:
-                        result = f"发现新版本 v{update.latest}（当前 v{__version__}），可按上方方式升级。"
-                    elif update.comparison == 0:
-                        result = f"当前已是 PyPI 最新发布版本 v{update.latest}。"
-                    else:
-                        result = f"当前版本 v{__version__} 高于 PyPI 最新发布版本 v{update.latest}。"
-                except UpdateCheckError as exc:
-                    result = str(exc)
+                result = run_check("检查更新", "正在检查 PyPI 最新发布版本…", check,
+                                   detail=f"当前版本 v{__version__}。本次检查不会自动安装更新。")
             else:
                 opened = open_project_link(pick)
                 result = ("已请求浏览器打开：" if opened else "无法自动打开浏览器，请手动访问：") + PROJECT_LINKS[pick]
@@ -365,7 +464,7 @@ _COOKIE_LABELS = {
     "xiaoyuzhou": "小宇宙",
     "xiaohongshu": "小红书",
 }
-_COOKIE_PLATFORMS = ("youtube", "bilibili", "douyin", "kuaishou", "xiaoyuzhou", "xiaohongshu")
+_COOKIE_PLATFORMS = ("bilibili", "youtube", "xiaohongshu", "douyin", "kuaishou", "xiaoyuzhou")
 _BROWSER_COOKIE_PLATFORMS = ("youtube", "bilibili", "douyin", "kuaishou")
 
 
@@ -383,7 +482,7 @@ def _cookie_status_text(cookie_mgr, platform: str) -> str:
             detail += " + 手动 Cookie"
         return f"✓ 已登录（{detail}）"
     if cookie:
-        return f"✓ 已登录（手动 Cookie，{len(cookie)} 字符）"
+        return "✓ 已登录（手动 Cookie）"
     return "✗ 未登录"
 
 
@@ -391,47 +490,47 @@ def _cookie_platform_name(platform: str) -> str:
     return _COOKIE_LABELS.get(platform, platform)
 
 
-def _llm_status_text() -> str:
-    """返回供应商配置摘要，不暴露 API key 内容。"""
+def _llm_status_text():
     providers = ProviderService.get_all_providers_safe()
-    if not providers:
-        return "未配置供应商"
-    with_key = sum(bool(provider.get("api_key")) for provider in providers)
-    with_default = sum(
-        bool(get_app_config().get(f"default_model:{provider['id']}"))
-        for provider in providers
-    )
-    return f"供应商 {len(providers)} 个 / Key {with_key} 个 / 默认模型 {with_default} 个"
+    count = sum(bool(p.get("api_key")) for p in providers)
+    return f"已配置 {count} 个密钥" if count else "未填密钥"
 
 
 def _wizard_cookies(inq) -> None:
     """平台登录配置入口，独立于其它 setup 默认项并显示当前登录态。"""
     from app.services.cookie_manager import CookieConfigManager
 
+    current = None
     try:
         while True:
             mgr = CookieConfigManager()
-            _show_header("③ 平台登录")
-            print(f"{_DIM}状态仅表示本地已保存登录凭证；需要时可在平台菜单中重新扫码或粘贴。{_RESET}", file=sys.stdout)
-            choices = [
-                {
-                    "name": f"{_cookie_platform_name(platform):<8} {_cookie_status_text(mgr, platform)}",
-                    "value": platform,
-                }
-                for platform in _COOKIE_PLATFORMS
-            ]
-            choices += [
-                {"name": "＋ 手动输入其他平台 Cookie", "value": "custom"},
-                {"name": "← 返回主菜单", "value": "back"},
-            ]
-            pick = inq.select(message="选择平台（← 返回）", choices=choices, keybindings=_KB).execute()
+            _show_header("平台登录")
+            ui_print(f"{_DIM}仅显示本地凭证状态，未联网验证。{_RESET}", file=sys.stdout)
+            choices = [menu_item(_cookie_platform_name(platform), platform, _cookie_status_text(mgr, platform))
+                       for platform in _COOKIE_PLATFORMS]
+            choices += [menu_item("自定义平台", "custom"),
+                        menu_item("返回", "back")]
+            pick = inq.select(message="选择平台", choices=choices, default=current, keybindings=_KB).execute()
+
             if pick == "back":
                 return
+            current = pick
             if pick == "custom":
-                _show_header("平台登录 · 其他平台")
-                platform = inq.text(message="平台名（留空取消）", keybindings=_KB).execute().strip()
-                if platform:
-                    _save_cookie_manually(inq, platform)
+                _show_header("平台登录 · 自定义平台")
+                try:
+                    if active_dashboard():
+                        platform, cookie = _edit_fields(inq, "登录信息", [
+                            ("平台名称", "", False), ("Cookie", "", True),
+                        ])
+                        if platform and cookie:
+                            mgr.set(platform, cookie)
+                            ui_print("✓ 已保存平台登录信息", file=sys.stdout)
+                    else:
+                        platform = inq.text(message="平台名称", keybindings=_KB).execute().strip()
+                        if platform:
+                            _save_cookie_manually(inq, platform)
+                except KeyboardInterrupt:
+                    pass
                 continue
             _wizard_cookie_platform(inq, pick)
     except KeyboardInterrupt:
@@ -441,12 +540,12 @@ def _wizard_cookies(inq) -> None:
 def _save_cookie_manually(inq, platform: str) -> None:
     from app.services.cookie_manager import CookieConfigManager
 
-    cookie = inq.secret(message=f"{_cookie_platform_name(platform)} Cookie 值（留空取消）", keybindings=_KB).execute()
+    cookie = inq.secret(message=f"{_cookie_platform_name(platform)} Cookie", keybindings=_KB).execute()
     if cookie:
         CookieConfigManager().set(platform, cookie.strip())
-        print(f"{_GREEN}✓ 已保存 {_cookie_platform_name(platform)} 的 Cookie（登录态已记录）{_RESET}", file=sys.stdout)
+        ui_print(f"{_GREEN}✓ 已保存 {_cookie_platform_name(platform)} 的 Cookie（登录态已记录）{_RESET}", file=sys.stdout)
     else:
-        print(f"{_YELLOW}⚠ 未保存（Cookie 为空）{_RESET}", file=sys.stdout)
+        ui_print(f"{_YELLOW}⚠ 未保存（Cookie 为空）{_RESET}", file=sys.stdout)
 
 
 def _wizard_cookie_platform(inq, platform: str) -> None:
@@ -454,148 +553,158 @@ def _wizard_cookie_platform(inq, platform: str) -> None:
     from app.services.cookie_manager import CookieConfigManager
 
     qr_platforms = {"bilibili", "xiaoyuzhou", "xiaohongshu", "douyin"}
+    current = None
     try:
         while True:
             mgr = CookieConfigManager()
             label = _cookie_platform_name(platform)
             status = _cookie_status_text(mgr, platform)
-            _show_header(f"③ 平台登录 · {label}")
-            print(f"当前状态：{status}", file=sys.stdout)
+            _show_header(f"平台登录 · {label}")
+            ui_print(f"当前状态：{status}", file=sys.stdout)
             choices = []
             if platform in qr_platforms:
-                choices.append({"name": "扫码登录（推荐）", "value": "login"})
+                choices.append({"name": "扫码登录", "value": "login"})
             if platform in _BROWSER_COOKIE_PLATFORMS:
-                choices.append({"name": "读取浏览器登录态", "value": "browser"})
+                choices.append({"name": "浏览器登录", "value": "browser"})
             choices.append({"name": "手动输入 Cookie", "value": "manual"})
             if mgr.get(platform) or mgr.get_browser(platform):
-                choices.append({"name": "清除当前登录态", "value": "clear"})
-            choices.append({"name": "← 返回平台列表", "value": "back"})
-            pick = inq.select(message=f"管理 {label}（← 返回）", choices=choices, keybindings=_KB).execute()
+                choices.append({"name": "清除登录", "value": "clear"})
+            choices.append({"name": "返回", "value": "back"})
+            pick = inq.select(message=f"管理 {label}", choices=choices, default=current, keybindings=_KB).execute()
             if pick == "back":
                 return
+            current = pick
             if pick == "login":
-                _login_cli([platform], exit_on_fail=False)
+                _scan_login(platform)
             elif pick == "manual":
-                if platform == "xiaoyuzhou":
-                    _login_cli([platform, "--token"], exit_on_fail=False)
-                elif platform in {"xiaohongshu", "douyin"}:
-                    _login_cli([platform, "--cookie"], exit_on_fail=False)
-                else:
-                    _save_cookie_manually(inq, platform)
+                try:
+                    if platform == "xiaoyuzhou":
+                        _login_cli([platform, "--token"], exit_on_fail=False)
+                    elif platform in {"xiaohongshu", "douyin"}:
+                        _login_cli([platform, "--cookie"], exit_on_fail=False)
+                    else:
+                        _save_cookie_manually(inq, platform)
+                except KeyboardInterrupt:
+                    continue
             elif pick == "browser":
-                browser = inq.select(
-                    message="选择浏览器",
-                    choices=[{"name": name, "value": name} for name in ("safari", "chrome", "edge", "firefox")],
-                    keybindings=_KB,
-                ).execute()
+                try:
+                    browser = inq.select(
+                        message="选择浏览器",
+                        choices=[{"name": name, "value": name} for name in ("safari", "chrome", "edge", "firefox")],
+                        keybindings=_KB,
+                    ).execute()
+                except KeyboardInterrupt:
+                    continue
                 if platform == "youtube":
                     _login_cli(["youtube", "--browser", browser], exit_on_fail=False)
                 else:
                     mgr.set_browser(platform, browser)
-                    print(f"{_GREEN}✓ 已保存 {label} 的浏览器登录态（{browser}）{_RESET}", file=sys.stdout)
+                    ui_print(f"{_GREEN}✓ 已保存 {label} 的浏览器登录态（{browser}）{_RESET}", file=sys.stdout)
             elif pick == "clear":
-                confirmed = inq.confirm(message=f"确认清除 {label} 的登录态？", default=False, keybindings=_KB).execute()
+                try:
+                    confirmed = inq.confirm(message=f"确认清除 {label} 的登录态？", default=False, keybindings=_KB).execute()
+                except KeyboardInterrupt:
+                    continue
                 if confirmed:
                     mgr.delete(platform)
-                    print(f"{_GREEN}✓ 已清除 {label} 的登录态{_RESET}", file=sys.stdout)
+                    ui_print(f"{_GREEN}✓ 已清除 {label} 的登录态{_RESET}", file=sys.stdout)
     except KeyboardInterrupt:
         return
 
 
 def _wizard_llm(inq) -> None:
+    current = None
     try:
         while True:
-            _show_header("MLLM供应商")
+            _show_header("笔记与导出 · 总结模型")
             provs = ProviderService.get_all_providers_safe()
+            cfg = get_app_config()
             choices = []
             for p in provs:
-                default_model = get_app_config().get(f"default_model:{p['id']}")
-                suffix = f"  ⤷默认={default_model}" if default_model else ""
-                choices.append(
-                    {
-                        "name": f"{p['id']:<10} {p['name']:<12} key={'✓已填' if p['api_key'] else '空'}  {sanitize_url(p['base_url'])}{suffix}",
-                        "value": ("open", p["id"]),
-                    }
-                )
+                model = cfg.get(f"default_model:{p['id']}")
+                status = "已填密钥" if p["api_key"] else "未填密钥"
+                choices.append(menu_item(p["name"], ("open", p["id"]), f"{status} · {model}" if model else status))
             choices += [
-                {"name": "＋ 新增供应商（中转站/自建）", "value": ("add", None)},
-                {"name": "← 返回主菜单", "value": ("back", None)},
+                {"name": "添加供应商", "value": ("add", None)},
+                {"name": "返回", "value": ("back", None)},
             ]
-            pick = inq.select(message="选择要管理的供应商（← 返回）", choices=choices, keybindings=_KB).execute()
+            pick = inq.select(message="选择供应商", choices=choices, default=current, keybindings=_KB).execute()
+            current = pick
             if pick[0] == "back":
                 return
             if pick[0] == "add":
                 _show_header("新增供应商")
-                name = inq.text(message="供应商名称", keybindings=_KB).execute()
-                base_url = inq.text(message="base_url（如 https://relay.example.com/v1）", keybindings=_KB).execute()
-                key = inq.secret(message="API key（隐藏输入）", keybindings=_KB).execute()
+                try:
+                    name, base_url, key = _edit_fields(inq, "服务信息", [
+                        ("供应商名称", "", False), ("API 地址", "", False), ("API Key", "", True),
+                    ])
+                except KeyboardInterrupt:
+                    continue
                 if name and base_url and key:
                     try:
                         new_id = ProviderService.add_provider(name=name, api_key=key, base_url=base_url, logo="custom", type_="custom")
-                        print(f"{_GREEN}✓ 已新增 {name} → id={new_id}{_RESET}", file=sys.stdout)
+                        ui_print(f"{_GREEN}✓ 已新增 {name} → id={new_id}{_RESET}", file=sys.stdout)
                     except ValueError as exc:
                         # 重名等校验错误就地消化，向导不崩（已填的 key/base_url 不浪费，#120）
-                        print(f"{_YELLOW}⚠ {exc}（未新增）{_RESET}", file=sys.stdout)
+                        ui_print(f"{_YELLOW}⚠ {exc}（未新增）{_RESET}", file=sys.stdout)
                 else:
-                    print(f"{_YELLOW}⚠ 信息不完整，未新增{_RESET}", file=sys.stdout)
+                    ui_print(f"{_YELLOW}⚠ 信息不完整，未新增{_RESET}", file=sys.stdout)
                 continue
             _wizard_llm_provider(inq, pick[1])
     except KeyboardInterrupt:
-        return  # 左键/Ctrl-C → 返回主菜单
+        return
 
 
 def _wizard_llm_provider(inq, pid) -> None:
     """单个供应商的子菜单：编辑 key/base_url / 检测连接→列模型→设默认 / 返回。"""
+    current = "edit"
     try:
         while True:
-            _show_header(f"管理供应商 {pid}")
+            _show_header(f"总结模型 · {pid}")
+            provider = ProviderService.get_provider_by_id(pid)
+            if provider:
+                ui_print(f"  {sanitize_url(provider['base_url'])}", file=sys.stdout)
             cur = get_app_config().get(f"default_model:{pid}")
             pick = inq.select(
-                message=f"管理 {pid}（默认模型：{cur or '未设置'}）",
+                message=f"默认模型 · {cur or '未设置'}",
                 choices=[
-                    {"name": "✏ 编辑 API key / base_url", "value": "edit"},
-                    {"name": "🔌 检测连接 → 列出模型 → 设默认", "value": "test"},
-                    {"name": "← 返回供应商列表", "value": "back"},
+                    {"name": "编辑连接", "value": "edit"},
+                    {"name": "测试与选模", "value": "test"},
+                    {"name": "返回", "value": "back"},
                 ],
-                keybindings=_KB,
+                default=current, keybindings=_KB,
             ).execute()
             if pick == "back":
                 return
-            if pick == "edit":
-                _edit_provider(inq, pid)
-            else:
-                _test_and_set_default(inq, pid)
+            current = pick
+            try:
+                if pick == "edit":
+                    _edit_provider(inq, pid)
+                else:
+                    _test_and_set_default(inq, pid)
+            except KeyboardInterrupt:
+                continue
     except KeyboardInterrupt:
-        return  # 左键/Ctrl-C → 返回供应商列表（只退一级）
+        return
 
 
 def _edit_provider(inq, pid) -> None:
     """编辑供应商的 API key / base_url（key 为空=保持不变）。"""
     _show_header(f"编辑供应商 {pid}")
-    key = inq.secret(message="新的 API key（直接回车保持不变）", keybindings=_KB).execute()
-    if key:
-        # #123 B8：update_provider 对不存在返回 None、对真实异常（DB 锁等）抛
-        # ValueError——后者必须如实报出原因，不能伪装成「不存在」。
-        try:
-            updated = ProviderService.update_provider(pid, {"api_key": key})
-        except ValueError as e:
-            print(f"{_YELLOW}⚠ {e}{_RESET}", file=sys.stdout)
-            updated = None
-        if updated:
-            print(f"{_GREEN}✓ 已更新 {pid} 的 key{_RESET}", file=sys.stdout)
-        elif updated is None:
-            print(f"{_YELLOW}⚠ 更新 {pid} 的 key 失败（供应商不存在？）{_RESET}", file=sys.stdout)
-    base_url = inq.text(message="base_url（直接回车保持不变）", keybindings=_KB).execute()
-    if base_url:
-        try:
-            updated = ProviderService.update_provider(pid, {"base_url": base_url})
-        except ValueError as e:
-            print(f"{_YELLOW}⚠ {e}{_RESET}", file=sys.stdout)
-            updated = None
-        if updated:
-            print(f"{_GREEN}✓ 已更新 {pid} 的 base_url{_RESET}", file=sys.stdout)
-        elif updated is None:
-            print(f"{_YELLOW}⚠ 更新 {pid} 的 base_url 失败（供应商不存在？）{_RESET}", file=sys.stdout)
+    ui_print("留空保留原设置，更换地址需重填密钥。", file=sys.stdout)
+    key, base_url = _edit_fields(inq, "连接设置", [("API Key", "", True), ("API 地址", "", False)])
+    changes = {k: v for k,v in (("api_key", key), ("base_url", base_url)) if v}
+    if not changes:
+        return
+    try:
+        updated = ProviderService.update_provider(pid, changes)
+    except ValueError as exc:
+        ui_print(f"{_YELLOW}⚠ {exc}{_RESET}", file=sys.stdout)
+        return
+    if updated:
+        ui_print(f"{_GREEN}✓ 已更新 {pid} 的连接设置{_RESET}", file=sys.stdout)
+    else:
+        ui_print(f"{_YELLOW}⚠ 更新 {pid} 失败，找不到供应商。{_RESET}", file=sys.stdout)
 
 
 def _test_and_set_default(inq, pid) -> None:
@@ -603,34 +712,36 @@ def _test_and_set_default(inq, pid) -> None:
     _show_header(f"检测连接 {pid}")
     provider = ProviderService.get_provider_by_id(pid)
     if not provider:
-        print(f"{_YELLOW}⚠ 供应商 {pid} 不存在{_RESET}", file=sys.stdout)
+        ui_print(f"{_YELLOW}⚠ 供应商 {pid} 不存在{_RESET}", file=sys.stdout)
         return
     if not provider.get("api_key"):
-        print(f"{_DIM}（该供应商未填 key；Ollama 可无 key 直测）{_RESET}", file=sys.stdout)
-    r = probe_models(provider.get("api_key"), provider.get("base_url"), name=provider.get("name", ""))
+        ui_print(f"{_DIM}（该供应商未填 key；Ollama 可无 key 直测）{_RESET}", file=sys.stdout)
+    r = run_with_status("正在读取模型列表…", lambda: probe_models(
+        provider.get("api_key"), provider.get("base_url"), name=provider.get("name", ""),
+    ))
     if r["ok"]:
-        print(f"{_GREEN}✓ 连接成功：{len(r['models'])} 个模型{_RESET}", file=sys.stdout)
-        for m in sorted(set(r["models"]))[:30]:
-            print(f"  {_DIM}{m}{_RESET}", file=sys.stdout)
-        if len(r["models"]) > 30:
-            print(f"{_DIM}… 共 {len(r['models'])} 个，仅显示前 30{_RESET}", file=sys.stdout)
+        ui_print(f"{_GREEN}✓ 连接成功：{len(r['models'])} 个模型{_RESET}", file=sys.stdout)
+
+
         _pick_default_model(inq, pid, r["models"])
         return
     # /v1/models 失败 → 提示 + 可选降级 chat 探测
-    print(f"{_YELLOW}✗ 无法从 /v1/models 获取模型列表：{r['error']}{_RESET}", file=sys.stdout)
-    print(f"{_DIM}部分中转站 / 自建网关不实现 /v1/models，可改用「最小对话请求」检测。{_RESET}", file=sys.stdout)
+    ui_print(f"{_YELLOW}✗ 无法从 /v1/models 获取模型列表：{r['error']}{_RESET}", file=sys.stdout)
+    ui_print(f"{_DIM}部分中转站 / 自建网关不实现 /v1/models，可改用「最小对话请求」检测。{_RESET}", file=sys.stdout)
     try:
         if inq.confirm(message="改用「最小对话请求」检测？需要输入一个模型名", default=True, keybindings=_KB).execute():
-            model = inq.text(message="模型名（如 deepseek-chat / llama3 / qwen-plus）", keybindings=_KB).execute()
+            model = inq.text(message="模型 ID", keybindings=_KB).execute()
             if model:
-                c = probe_chat(provider.get("api_key"), provider.get("base_url"), model)
+                c = run_with_status("正在测试总结模型…", lambda: probe_chat(
+                    provider.get("api_key"), provider.get("base_url"), model,
+                ))
                 if c["ok"]:
-                    print(f"{_GREEN}✓ 连接成功（model={model}）{_RESET}", file=sys.stdout)
+                    ui_print(f"{_GREEN}✓ 连接成功（model={model}）{_RESET}", file=sys.stdout)
                     _set_default_model(pid, model)
                 else:
-                    print(f"{_YELLOW}✗ chat 检测失败：{c['error']}{_RESET}", file=sys.stdout)
+                    ui_print(f"{_YELLOW}✗ chat 检测失败：{c['error']}{_RESET}", file=sys.stdout)
     except KeyboardInterrupt:
-        return  # 左键/Ctrl-C → 回子菜单
+        return
 
 
 def _pick_default_model(inq, pid, models) -> None:
@@ -639,14 +750,14 @@ def _pick_default_model(inq, pid, models) -> None:
     unique = sorted(set(models))[:30]
     choices = []
     if cur and cur not in unique:
-        choices.append({"name": f"● {cur}（当前默认）", "value": cur})
-    choices += [{"name": f"● {m}", "value": m} for m in unique]
+        choices.append(menu_item(cur, cur, "当前"))
+    choices += [menu_item(m, m) for m in unique]
     choices += [
-        {"name": "⌨ 手动输入模型名", "value": "__manual__"},
-        {"name": "不设置（清除默认）", "value": "__clear__"},
-        {"name": "← 取消", "value": "__cancel__"},
+        {"name": "手动输入", "value": "__manual__"},
+        {"name": "清除默认", "value": "__clear__"},
+        {"name": "取消", "value": "__cancel__"},
     ]
-    pick = inq.select(message=f"选择 {pid} 的默认模型（← 取消）", choices=choices, keybindings=_KB).execute()
+    pick = inq.select(message=f"选择 {pid} 的默认模型", choices=choices, keybindings=_KB).execute()
     if pick == "__cancel__":
         return
     if pick == "__clear__":
@@ -670,71 +781,117 @@ def _set_default_model(pid: str, model_name: "str | None") -> None:
         set_app_config(f"default_model:{pid}", model_name)
         if not get_model_by_provider_and_name(pid, model_name):
             insert_model(provider_id=pid, model_name=model_name)
-        print(f"{_GREEN}✓ 已设置 {pid} 的默认模型：{model_name}{_RESET}", file=sys.stdout)
+        ui_print(f"{_GREEN}✓ 已设置 {pid} 的默认模型：{model_name}{_RESET}", file=sys.stdout)
     else:
         remove_app_config(f"default_model:{pid}")
-        print(f"{_YELLOW}✓ 已清除 {pid} 的默认模型{_RESET}", file=sys.stdout)
+        ui_print(f"{_YELLOW}✓ 已清除 {pid} 的默认模型{_RESET}", file=sys.stdout)
+
+
+def _manage_asr_models(inq):
+    from app.utils.model_status import (
+        check_mlx_whisper_model_exists,
+        check_whisper_model_exists,
+    )
+
+    while True:
+        _show_header("语音转写 · 本地模型")
+        choices = []
+        for engine, name, exists in (("fast-whisper", "Faster Whisper", check_whisper_model_exists),
+                                     ("mlx-whisper", "MLX Whisper", check_mlx_whisper_model_exists)):
+            for size in _WHISPER_SIZES:
+                if exists(size):
+                    choices.append(menu_item(name, (engine, size), size))
+        if not choices:
+            ui_print("暂无已下载的模型。选择转写引擎后可下载。", file=sys.stdout)
+            _press_any_key()
+            return
+        choices.append(menu_item("返回", "back"))
+        try:
+            item = inq.select(message="查看或卸载模型", choices=choices, keybindings=_KB).execute()
+            if item == "back":
+                return
+            engine, size = item
+            _show_uninstall_option(inq, engine, size, f"{engine} · {size}")
+            _press_any_key()
+        except KeyboardInterrupt:
+            return
+
+
+_SPEECH_ENGINES = (
+    ("fast-whisper", "Faster Whisper"),
+    ("mlx-whisper", "MLX Whisper"),
+    ("funasr", "FunASR"),
+    ("groq", "Groq"),
+    ("bcut", "必剪"),
+    ("kuaishou", "快手"),
+)
+
+_SPEECH_HINTS = {
+    "fast-whisper": "在电脑上转写。初次使用可选 small 模型。",
+    "mlx-whisper": "适合使用苹果芯片的 Mac，利用 GPU 加速。",
+    "funasr": "适合中文录音，需另装 FunASR。",
+    "groq": "把音频发到 Groq 转写，需要 API 密钥。",
+    "bcut": "把音频上传到必剪转写。",
+    "kuaishou": "把音频上传到快手转写。",
+}
 
 
 def _wizard_transcriber(inq) -> None:
-    try:
-        while True:
-            cfg = TranscriberConfigManager().get_config()
-            cur = f"{cfg['transcriber_type']} / {cfg['whisper_model_size']}"
-            _show_header("② 语音转写引擎")
-            cur_engine = cfg["transcriber_type"]
-            choices = []
-            for val, base in (
-                ("fast-whisper", "fast-whisper"),
-                ("groq", "groq"),
-                ("bcut", "bcut"),
-                ("kuaishou", "kuaishou"),
-                ("mlx-whisper", "mlx-whisper"),
-                ("funasr", "funasr"),
-            ):
-                # 注意：InquirerPy 选择项 name 里不能嵌 ANSI 转义码（会原样显示），用纯文本
-                if val == cur_engine:
-                    mark = "（当前"
-                    if val in ("fast-whisper", "mlx-whisper"):
-                        mark += f" / 尺寸 {cfg['whisper_model_size']}"
-                    mark += "）"
-                else:
-                    mark = ""
-                choices.append({"name": base + mark, "value": val})
-            choices.append(
-                {"name": f"音频预处理（{'开' if cfg.get('enable_preprocess') else '关'}）", "value": "preprocess"}
-            )
-            choices.append(
-                {"name": f"说话人分离（{'开' if cfg.get('diarization') else '关'}）", "value": "diarization"}
-            )
-            choices.append({"name": "← 返回主菜单", "value": "back"})
+    current = None
+    while True:
+        cfg = TranscriberConfigManager().get_config()
+        _show_header("语音转写")
+        cur_engine = cfg["transcriber_type"]
+        choices = []
+        for val, name in _SPEECH_ENGINES:
+            status = ""
+            if val == cur_engine:
+                status = "当前"
+                if val in ("fast-whisper", "mlx-whisper"):
+                    status += f" · {cfg['whisper_model_size']}"
+            choices.append(menu_item(name, val, status, hint=_SPEECH_HINTS[val]))
+        choices += [
+            menu_item("音频预处理", "preprocess", "开" if cfg.get("enable_preprocess") else "关",
+                      hint="转写前统一音频格式，长录音会分段处理。"),
+            menu_item("说话人分离", "diarization", "开" if cfg.get("diarization") else "关",
+                      hint="区分不同人的发言，适合会议和访谈。"),
+            menu_item("本地模型", "models", hint="查看或移除已下载的语音模型。"),
+            menu_item("返回", "back"),
+        ]
+        try:
             pick = inq.select(
-                message=f"当前引擎：{cur}",
+                message="转写设置",
                 choices=choices,
                 # 与 _TRANSCRIBER_ENGINES 同源：漏 funasr 会让当前引擎为 funasr 的用户
                 # 回车确认时被光标默认位切回 fast-whisper（#124 A1）
-                default=cur_engine if cur_engine in _TRANSCRIBER_ENGINES else "fast-whisper",
+                default=current or (cur_engine if cur_engine in _TRANSCRIBER_ENGINES else "fast-whisper"),
                 keybindings=_KB,
             ).execute()
             if pick == "back":
                 return
+        except KeyboardInterrupt:
+            return
+        current = pick
+        try:
+            if pick == "models":
+                _manage_asr_models(inq)
+                continue
             if pick == "preprocess":
                 _show_header("音频预处理")
-                print(
-                    f"{_DIM}转写前先把音频归一化为 16kHz mono wav；超长音频自动分块（云端引擎受益；"
-                    f"faster-whisper 自带 VAD 也有帮助）。零额外依赖。{_RESET}",
+                ui_print(
+                    f"{_DIM}统一音频格式，自动切分长录音。平时转写正常可保持关闭。{_RESET}",
                     file=sys.stdout,
                 )
                 cur_on = bool(cfg.get("enable_preprocess", False))
                 on = inq.confirm(message="启用音频预处理？", default=cur_on, keybindings=_KB).execute()
                 TranscriberConfigManager().update_config(cfg["transcriber_type"], enable_preprocess=bool(on))
-                print(f"{_GREEN}✓ 音频预处理：{'开' if on else '关'}{_RESET}", file=sys.stdout)
+                ui_print(f"{_GREEN}✓ 音频预处理：{'开' if on else '关'}{_RESET}", file=sys.stdout)
                 continue
             if pick == "diarization":
                 _show_header("说话人分离")
-                print(
-                    f"{_DIM}用 pyannote 给转写标说话人（会议纪要/多人口播）。需要 torch + HF_TOKEN + 在"
-                    f"huggingface.co 同意模型授权（重依赖，可选安装）。{_RESET}",
+                ui_print(
+                    f"{_DIM}在文字稿里标出不同的说话人。单人授课通常不用开。\n"
+                    f"需要 pyannote、torch 和 Hugging Face 令牌，并同意模型授权。{_RESET}",
                     file=sys.stdout,
                 )
                 cur_on = bool(cfg.get("diarization", False))
@@ -743,30 +900,31 @@ def _wizard_transcriber(inq) -> None:
                     import importlib.util
 
                     if importlib.util.find_spec("pyannote") is None:
-                        print(
+                        ui_print(
                             f"{_YELLOW}⚠ 当前环境未装 pyannote（可选依赖）。{_RESET}",
                             file=sys.stdout,
                         )
-                        print(
+                        ui_print(
                             f"{_DIM}`uv tool install --with pyannote.audio --with torch videonote`，或用 `uvx --with pyannote.audio --with torch videonote` 运行。{_RESET}",
                             file=sys.stdout,
                         )
-                    hf = inq.secret(message="HuggingFace token（HF_TOKEN，留空跳过）", keybindings=_KB).execute()
+                    hf = inq.secret(message="Hugging Face Token · 可留空", keybindings=_KB).execute()
                     if hf:
                         set_app_config("hf_token", hf)
                 TranscriberConfigManager().update_config(cfg["transcriber_type"], diarization=bool(on))
-                print(f"{_GREEN}✓ 说话人分离：{'开' if on else '关'}{_RESET}", file=sys.stdout)
+                ui_print(f"{_GREEN}✓ 说话人分离：{'开' if on else '关'}{_RESET}", file=sys.stdout)
                 continue
             if pick in ("fast-whisper", "mlx-whisper"):
                 _show_header(f"选择 {pick} 模型尺寸")
+                ui_print("第一次可选 small。更大的模型需要更多内存和下载空间。", file=sys.stdout)
                 sizes = [{"name": s, "value": s} for s in _WHISPER_SIZES]
-                sizes.append({"name": "← 取消", "value": "back"})
+                sizes.append({"name": "取消", "value": "back"})
                 size = inq.select(message="模型尺寸", choices=sizes, default=cfg["whisper_model_size"], keybindings=_KB).execute()
                 if size == "back":
                     continue
                 TranscriberConfigManager().update_config(pick, size)
-                print(f"{_GREEN}✓ 已切换 {pick} / {size}{_RESET}", file=sys.stdout)
-                print(f"{_DIM}（检查模型是否已下载…）{_RESET}", file=sys.stdout)
+                ui_print(f"{_GREEN}✓ 已切换 {pick} / {size}{_RESET}", file=sys.stdout)
+                ui_print(f"{_DIM}检查本地模型…{_RESET}", file=sys.stdout)
                 # 本地引擎：检查模型是否已下载，未下载则询问是否现在下载
                 from app.utils.model_status import (
                     check_mlx_whisper_model_exists,
@@ -777,22 +935,20 @@ def _wizard_transcriber(inq) -> None:
                     downloaded = check_whisper_model_exists(size, "whisper")
                     dl_fn = lambda: _download_whisper(size)
                     label = f"whisper-{size}"
-                    mlx_missing = False
                 else:  # mlx-whisper
                     # mlx-whisper 是可选依赖；用 find_spec 轻量判断（避免 import mlx_whisper 卡顿）
                     import importlib.util
 
-                    mlx_missing = importlib.util.find_spec("mlx_whisper") is None
-                    if mlx_missing:
-                        print(
+                    if importlib.util.find_spec("mlx_whisper") is None:
+                        ui_print(
                             f"{_YELLOW}⚠ 当前环境未装 mlx-whisper（可选依赖）。{_RESET}"
                             f"{_DIM}想用 mlx：`uv tool install --with mlx-whisper videonote`，"
                             f"或用 `uvx --with mlx-whisper videonote` 运行。{_RESET}",
                             file=sys.stdout,
                         )
-                        if inq.confirm(message="改用 fast-whisper（当前环境可用）？", default=True, keybindings=_KB).execute():
+                        if inq.confirm(message="改用 Faster Whisper？", default=True, keybindings=_KB).execute():
                             TranscriberConfigManager().update_config("fast-whisper", size)
-                            pick, mlx_missing = "fast-whisper", False
+                            current = pick = "fast-whisper"
                             downloaded = check_whisper_model_exists(size, "whisper")
                             dl_fn = lambda: _download_whisper(size)
                             label = f"whisper-{size}"
@@ -803,54 +959,62 @@ def _wizard_transcriber(inq) -> None:
                         dl_fn = lambda: _download_mlx_model(size)
                         label = f"mlx-whisper-{size}"
                 if downloaded:
-                    # 已下载：显示位置 + 可卸载 + 暂留
-                    _show_header(f"{label} 已下载")
-                    print(f"{_GREEN}✓ {label} 已下载{_RESET}", file=sys.stdout)
-                    _show_uninstall_option(inq, pick, size, label)
-                    try:
-                        input("（按回车返回）", )
-                    except (EOFError, KeyboardInterrupt):
-                        pass
-                    continue
-                elif inq.confirm(message=f"本地模型 {label} 尚未下载，现在下载？（约几十MB~数GB）", default=False, keybindings=_KB).execute():
+                    ui_print(f"{_GREEN}✓ 模型已就绪{_RESET}", file=sys.stdout)
+                    _press_any_key()
+                elif inq.confirm(message=f"下载 {label}？需要几十 MB 至数 GB 空间。", default=False, keybindings=_KB).execute():
                     # 专门的下载界面：进度条 + 完成后停留 + 位置/卸载，避免立刻跳回
                     _show_header(f"下载 {label}")
-                    print("", file=sys.stdout)
                     try:
-                        dl_fn()
-                        print(f"{_GREEN}✓ {label} 下载完成{_RESET}", file=sys.stdout)
-                        _show_uninstall_option(inq, pick, size, label)
+                        run_with_status(f"正在下载 {label}…", dl_fn)
+                        ui_print(f"{_GREEN}✓ {label} 下载完成{_RESET}", file=sys.stdout)
                     except Exception as e:
-                        print(f"{_YELLOW}⚠ 下载失败：{e}（可稍后 `videonote transcriber download {size}` 重试）{_RESET}", file=sys.stdout)
-                    try:
-                        input("（按回车返回）", )
-                    except (EOFError, KeyboardInterrupt):
-                        pass
+                        ui_print(f"{_YELLOW}⚠ 下载失败：{sanitize_error_text(e)}（可稍后重试）{_RESET}", file=sys.stdout)
+                    _press_any_key()
             else:
                 TranscriberConfigManager().update_config(pick)
-                print(f"{_GREEN}✓ 已切换 {pick}{_RESET}", file=sys.stdout)
+                ui_print(f"{_GREEN}✓ 已切换 {pick}{_RESET}", file=sys.stdout)
                 if pick == "funasr":
                     import importlib.util
 
                     if importlib.util.find_spec("funasr") is None:
-                        print(
+                        ui_print(
                             f"{_YELLOW}⚠ 当前环境未装 funasr（可选重依赖）。{_RESET}",
                             file=sys.stdout,
                         )
-                        print(
+                        ui_print(
                             f"{_DIM}`uv tool install --with funasr --with torch videonote`，或用 `uvx --with funasr --with torch videonote` 运行。{_RESET}",
                             file=sys.stdout,
                         )
-    except KeyboardInterrupt:
-        return  # 左键/Ctrl-C → 返回主菜单
+        except KeyboardInterrupt:
+            continue
 
 
 def _wemm_choices():
     from app.video_providers import wemm_models as models
 
-    return [(f"WeMM-Video-{size} · {models.total_size(size)/1e9:.2f} GB · "
-             f"{'已下载' if models.installed(size) else '未下载或不完整'}", size)
+    return [(f"{size}    {models.total_size(size)/1e9:.2f} GB    "
+             f"{'已下载' if models.installed(size) else '未就绪'}", size)
             for size in models.BUNDLES]
+
+
+def _wemm_acceleration(runner):
+    from app.video_providers import wemm_device
+
+    probe = run_with_status("正在验证 WeMM 的 GPU 计算能力…", lambda: wemm_device.probe(runner))
+    if probe.gpu:
+        ui_print(f"{_GREEN}✓ GPU 计算测试通过：{probe.gpu}{_RESET}", file=sys.stdout)
+    else:
+        ui_print(f"{_YELLOW}{probe.reason}，自动模式将使用 CPU。{_RESET}", file=sys.stdout)
+        ui_print(wemm_device.platform_hint(), file=sys.stdout)
+    try:
+        override = wemm_device.override_layers()
+    except ValueError as exc:
+        ui_print(f"{_YELLOW}{exc}。仍可下载和校验权重。{_RESET}", file=sys.stdout)
+    else:
+        if override is not None:
+            target = "CPU" if override == 0 else f"GPU（请求层数 {override}）"
+            ui_print(f"VIDEONOTE_WEMM_GPU_LAYERS 已指定 {target}，优先于设备选择。", file=sys.stdout)
+    return probe.gpu
 
 
 def _wemm_cli(argv) -> None:
@@ -864,15 +1028,20 @@ def _wemm_cli(argv) -> None:
         cmd.add_argument("size", type=str.upper, choices=list(models.BUNDLES))
         if action != "download":
             cmd.add_argument("--directory", default="", help="已有三份 GGUF 文件的目录")
+        if action == "use":
+            cmd.add_argument("--device", choices=("auto", "gpu", "cpu"), help="默认自动验证 GPU，失败回退 CPU")
     args = parser.parse_args(argv)
     try:
         if args.action == "list":
-            print(f"wemm-native  {'已找到' if models.runner() else '未找到，请先安装官方运行程序'}", file=sys.stdout)
+            runner = models.runner()
+            print(f"wemm-native  {'已找到' if runner else '未找到，可下载和校验权重，暂不能本地推理'}", file=sys.stdout)
+            if runner:
+                _wemm_acceleration(runner)
             cfg = get_app_config()
             for label, size in _wemm_choices():
                 print(label, file=sys.stdout)
             if cfg.get("video_deployment") == "native":
-                print(f"已选 {cfg.get('video_native_model')} · {cfg.get('video_native_dir') or '内置下载目录'}", file=sys.stdout)
+                print(f"已选 {cfg.get('video_native_model')} · {cfg.get('video_native_device', 'auto')} · {cfg.get('video_native_dir') or '内置下载目录'}", file=sys.stdout)
         elif args.action == "download":
             print(f"下载并验证约 {models.total_size(args.size)/1e9:.2f} GB", file=sys.stdout)
             print(models.download(args.size), file=sys.stdout)
@@ -883,9 +1052,10 @@ def _wemm_cli(argv) -> None:
                 if not models.runner():
                     parser.error("未找到 wemm-native，请添加到 PATH 或设置 VIDEONOTE_WEMM_RUNNER")
                 directory = str(models.model_dir(args.size, args.directory)) if args.directory else ""
+                device = args.device or get_app_config().get("video_native_device", "auto")
                 update_app_config({"video_deployment":"native", "video_native_model":args.size,
-                                   "video_native_dir":directory})
-                print(f"已切换至本地 WeMM-Video-{args.size}", file=sys.stdout)
+                                   "video_native_dir":directory, "video_native_device":device})
+                print(f"已设置辅助模型 WeMM-Video-{args.size} · {device}", file=sys.stdout)
             else:
                 print("三份权重 SHA-256 校验通过", file=sys.stdout)
     except (OSError, ValueError, RuntimeError) as exc:
@@ -893,30 +1063,149 @@ def _wemm_cli(argv) -> None:
 
 
 def _wizard_native(inq, cfg, select):
-    from app.video_providers import VideoSettings
+    from app.video_providers import VideoSettings, wemm_device
     from app.video_providers import wemm_models as models
 
-    if not models.runner():
-        raise ValueError("未找到 wemm-native。官方提供 Linux CPU/CUDA 构建说明，请先安装并加入 PATH，"
-                         "或设置 VIDEONOTE_WEMM_RUNNER。仅下载权重可用 videonote wemm download 2B")
-    size = select("选择本地 GGUF 权重（显示三份文件的总大小）", _wemm_choices(), cfg.get("video_native_model", "2B"))
+    _show_header("视频理解 · WeMM")
+    runner = models.runner()
+    if runner:
+        ui_print(f"{_GREEN}✓ 已找到 wemm-native{_RESET}（{runner}）", file=sys.stdout)
+        _wemm_acceleration(runner)
+    else:
+        ui_print(f"{_YELLOW}未找到 wemm-native。可下载和校验权重，暂不能在本机运行 WeMM。{_RESET}", file=sys.stdout)
+        ui_print(wemm_device.platform_hint(), file=sys.stdout)
+    size = select("模型权重", _wemm_choices(), cfg.get("video_native_model", "2B"))
     previous = cfg.get("video_native_dir", "") if cfg.get("video_native_model") == size else ""
-    folder = inq.text(message="已下载的权重目录（留空使用内置下载目录）",
+    if active_dashboard():
+        _show_header(f"本地 WeMM · {size}")
+    ui_print("留空使用内置目录。", file=sys.stdout)
+    folder = inq.text(message="权重目录",
                       default=previous, keybindings=_KB).execute().strip()
     if folder:
         folder = str(models.model_dir(size, folder))
-    print("正在核对权重版本及 SHA-256…", file=sys.stdout)
-    if not models.installed(size, folder, verify=True):
+    if not run_with_status("正在核对权重版本及 SHA-256…", lambda: models.installed(size, folder, verify=True)):
         if folder:
             raise ValueError("指定目录中的权重不完整或与固定版本不匹配，原文件未改动")
         if not inq.confirm(message=f"从腾讯 Hugging Face 仓库下载或修复 {size}（全量约 {models.total_size(size)/1e9:.2f} GB）？",
                            default=False, keybindings=_KB).execute():
+            ui_print("已取消下载。", file=sys.stdout)
             return None
-        models.download(size)
-    return VideoSettings("native", "gguf", model=size, weights_dir=folder)
+        run_with_status(f"正在下载并校验 WeMM-Video-{size}…",
+                        lambda: models.download(size, tqdm_class=_tqdm_bar()) if active_dashboard()
+                        else models.download(size))
+        ui_print(f"{_GREEN}✓ 下载完成{_RESET}", file=sys.stdout)
+    ui_print(f"{_GREEN}✓ WeMM-Video-{size} 三份权重 SHA-256 校验通过{_RESET}", file=sys.stdout)
+    ui_print(f"权重位置：{models.model_dir(size, folder)}", file=sys.stdout)
+    current_runner = models.runner()
+    if not current_runner:
+        ui_print(f"{_YELLOW}暂不能启用本地推理。将 wemm-native 加入 PATH 或设置 VIDEONOTE_WEMM_RUNNER 后，"
+              f"再来这里选择已有权重。{_RESET}", file=sys.stdout)
+        return None
+    if not inq.confirm(message=f"将 WeMM-Video-{size} 设为辅助模型？选否仅保留权重",
+                       default=True, keybindings=_KB).execute():
+        return None
+    if current_runner != runner:
+        _wemm_acceleration(current_runner)
+    override = wemm_device.override_layers()
+    label = "计算设备" if override is None else "默认设备"
+    device = select(label, [("自动", "auto"), ("GPU", "gpu"), ("CPU", "cpu")],
+                    cfg.get("video_native_device", "auto"))
+    return VideoSettings("native", "gguf", model=size, weights_dir=folder, device=device)
+
+
+def _video_status(cfg):
+    """Show effective CLI settings without exposing service addresses or credentials."""
+    from videonote_mcp.video_config import media_mode, video_settings
+
+    try:
+        mode = media_mode(cfg)
+        settings = video_settings(cfg)
+    except ValueError as exc:
+        return f"配置无效，{exc}"
+    strategy = {"auto": "自动判断", "speed": "速度优先", "quality": "质量优先"}[mode]
+    engine = {"grid": "仅用当前助手", "native": "WeMM-Video", "local": "本机 HTTP",
+              "remote": "通用 API", "gemini": "Gemini"}[settings.deployment]
+    if settings.deployment == "native":
+        from app.video_providers import wemm_models
+
+        engine += f"-{settings.model} · {settings.device.upper()}"
+        if not wemm_models.runner():
+            engine += "（缺少 wemm-native）"
+    elif settings.model:
+        engine += f" · {settings.model}"
+    return f"{strategy} / {engine}"
 
 
 def _wizard_video(inq) -> None:
+    try:
+        saved = _edit_video_config(inq)
+    except KeyboardInterrupt:
+        if active_dashboard():
+            raise
+        ui_print("已取消，视频配置未更改。", file=sys.stdout)
+    except (ValueError, RuntimeError, OSError) as exc:
+        ui_print(f"{_RED}✗ 视频配置未保存，{sanitize_error_text(exc)}{_RESET}", file=sys.stdout)
+    else:
+        if not saved:
+            ui_print("视频配置未更改，保留原有素材策略和引擎。", file=sys.stdout)
+    cfg = get_app_config()
+    ui_print(f"当前视频配置：{_video_status(cfg)}", file=sys.stdout)
+    if os.getenv("VIDEONOTE_MEDIA_MODE") or os.getenv("VIDEONOTE_VIDEO_DEPLOYMENT"):
+        ui_print("当前终端已指定环境变量，素材策略或引擎以环境变量为准。", file=sys.stdout)
+    if (os.getenv("VIDEONOTE_MEDIA_MODE") or cfg.get("media_mode")) == "speed":
+        ui_print("速度优先只读取文字，不会调用辅助模型。", file=sys.stdout)
+
+
+def _edit_fields(inq, title, fields):
+    view = active_dashboard()
+    if view:
+        return [value.strip() for value in view.form(title, fields)]
+    return [(inq.secret(message=label, keybindings=_KB) if secret else
+             inq.text(message=label, default=default, keybindings=_KB)).execute().strip()
+            for label, default, secret in fields]
+
+
+def _test_video_connection(settings, label, *, standalone=False):
+    from threading import Event
+
+    from app.exceptions.task import TaskCancelledError, check_cancel
+    from app.services.video_analysis import test_connection
+
+    cancel = Event()
+
+    def test():
+        result = test_connection(settings, cancel_event=cancel)
+        check_cancel(cancel)
+        return result
+
+    def check():
+        try:
+            channel = test() or settings.protocol
+        except TaskCancelledError:
+            return CheckResult("已取消测试", "辅助模型设置未更改。")
+        except (ValueError, RuntimeError, OSError) as exc:
+            reason = sanitize_error_text(exc)
+            if settings.api_key:
+                reason = reason.replace(settings.api_key, "<redacted>")
+            return CheckResult("✗ 测试失败", reason)
+        if channel in ("text", "responses_text"):
+            return CheckResult("⚠ 文字测试通过", f"{settings.model}  ·  可处理字幕或转写。需要分析视频时请选择视频协议。")
+        if channel in ("frames", "responses"):
+            return CheckResult("✓ 图文测试通过", f"{settings.model}  ·  可识别图片。自动接手连续视频需要支持 MP4 的协议。")
+        name = {"video_url": "Chat 视频", "wemm": "WeMM", "generateContent": "Gemini"}.get(channel, channel)
+        return CheckResult("✓ 测试通过", f"{settings.model}  ·  {name}")
+
+    sample = "合成文字" if settings.text_only else "合成图片" if settings.gateway else "带声音的合成视频"
+    detail = f"{settings.model}  ·  使用{sample}测试"
+    if standalone:
+        return run_check("测试辅助模型", label, check, detail=detail, cancel_event=cancel)
+    try:
+        return run_with_status(label, test, detail=detail, cancel_event=cancel)
+    except TaskCancelledError:
+        raise KeyboardInterrupt from None
+
+
+def _edit_video_config(inq) -> bool:
     """Keep local and remote credentials separate, and switch the profile atomically."""
     from app.video_providers import VideoSettings
 
@@ -926,239 +1215,340 @@ def _wizard_video(inq) -> None:
         return inq.select(message=label, choices=[{"name": n, "value": v} for n, v in choices],
                           default=default, keybindings=_KB).execute()
 
-    mode = select("默认素材策略", [("自动判断", "auto"), ("只读字幕或缓存文字", "speed"),
-                              ("质量优先，获取音视频", "quality")], cfg.get("media_mode", "auto"))
-    deployment = select("视频理解引擎", [("本地抽帧拼图", "grid"), ("本机 HTTP 服务", "local"),
-                                   ("通用 API / 中转站（地址 + API Key + 模型）", "remote"),
-                                   ("WeMM 本地 GGUF 权重（需 wemm-native）", "native"),
-                                   ("Google Gemini API（在线）", "gemini")], cfg.get("video_deployment", "grid"))
-    values = {"media_mode": mode, "video_deployment": deployment, "video_understanding": False}
-    try:
-        if deployment == "native":
-            settings = _wizard_native(inq, cfg, select)
-            if settings is None:
-                return
-            values.update(video_native_model=settings.model, video_native_dir=settings.weights_dir)
-        elif deployment == "gemini":
-            from videonote_mcp.video_config import GEMINI_DEFAULT
+    deployment = inq.select(message="选择辅助模型", choices=[
+        menu_item("仅用当前助手", "grid", "直接交付视频", hint="适合能直接分析视频的助手。只能看图时，请配置视频模型。"),
+        menu_item("本地 WeMM", "native", "在电脑上分析", hint="需要下载模型并安装 wemm-native 运行程序。"),
+        menu_item("通用 API", "remote", "兼容中转站", hint="已有服务商提供的地址和密钥？选这项。"),
+        menu_item("Gemini", "gemini", "Google 视频接口", hint="用 Google 的密钥发送视频片段，可能收费。"),
+        menu_item("本机服务", "local", "连接本地 HTTP 服务", hint="适合已在这台电脑上启动模型服务的用户。"),
+    ], default=cfg.get("video_deployment", "grid"), keybindings=_KB).execute()
+    values = {"video_deployment": deployment}
 
-            model = inq.text(message="Gemini 视频模型 ID", default=cfg.get("video_gemini_model", GEMINI_DEFAULT),
+    if deployment == "native":
+        settings = _wizard_native(inq, cfg, select)
+        if settings is None:
+            return False
+        values.update(video_native_model=settings.model, video_native_dir=settings.weights_dir,
+                      video_native_device=settings.device)
+    elif deployment == "gemini":
+        from videonote_mcp.video_config import GEMINI_DEFAULT
+
+        _show_header("视频理解 · Gemini")
+        ui_print("密钥留空可保留原设置。", file=sys.stdout)
+        model, key = _edit_fields(inq, "连接设置", [
+            ("模型 ID", cfg.get("video_gemini_model", GEMINI_DEFAULT), False),
+            ("Gemini API Key", "", True),
+        ])
+        key = key or cfg.get("video_gemini_api_key", "")
+        settings = VideoSettings("gemini", "generateContent", model=model, api_key=key)
+        values.update(video_gemini_model=model, video_gemini_api_key=key)
+    elif deployment != "grid":
+        prefix = f"video_{deployment}_"
+        from app.video_providers.gateway import Gateway, normalize_url
+
+        _show_header("视频理解 · " + ("通用 API" if deployment == "remote" else "本机服务"))
+        ui_print("辅助分析连续视频请选「Chat · 视频」或「WeMM」。「自动」仅发送图文或字幕。", file=sys.stdout)
+        protocol = select("协议", [
+            ("自动", "auto"),
+            ("Chat · 图文", "frames"),
+            ("Responses · 图文", "responses"),
+            ("Chat · 文字", "text"),
+            ("Responses · 文字", "responses_text"),
+            ("Chat · 视频", "video_url"),
+            ("WeMM", "wemm")],
+            cfg.get(prefix + "protocol", "auto"))
+        default = "http://127.0.0.1:8000/v1" if deployment == "local" else ""
+        can_list = protocol not in ("wemm", "video_url")
+        fields = [("API 地址", cfg.get(prefix + "base_url", default), False), ("API Key", "", True)]
+        view = active_dashboard()
+        if view:
+            _show_header("视频理解 · " + ("通用 API" if deployment == "remote" else "本机服务"))
+            fields.append(("模型 ID", cfg.get(prefix + "model", ""), False))
+            if deployment == "remote":
+                ui_print("从服务商后台复制 API 地址和密钥。", file=sys.stdout)
+            if can_list:
+                ui_print("不知道模型 ID？留空提交，再从列表里选。", file=sys.stdout)
+        ui_print("同一地址留空可沿用密钥，换地址需重填。输入 - 清除。", file=sys.stdout)
+        address, key, *entered = _edit_fields(inq, "连接设置", fields)
+        if view:
+            _show_header("视频理解 · " + ("通用 API" if deployment == "remote" else "本机服务"))
+        url = normalize_url(address)
+        same = url == cfg.get(prefix + "base_url")
+        key = "" if key == "-" else key or (cfg.get(prefix + "api_key", "") if same else "")
+        model = entered[0] if entered else ""
+        if not model and can_list and (view or inq.confirm(
+            message="读取模型列表？选否可手填",
+            default=True, keybindings=_KB,
+        ).execute()):
+            gateway = Gateway(VideoSettings(deployment, protocol, url, "list", key))
+            options = run_with_status("正在读取模型列表…", gateway.models)
+            if options:
+                current_model = cfg.get(prefix + "model") if same else None
+                model = select("选择模型",
+                               [(name,name) for name in options]+[("手动输入","")],
+                               current_model if current_model in options else options[0])
+            else:
+                ui_print("未取得模型列表，请检查密钥或手动填写模型 ID。", file=sys.stdout)
+        if not model:
+            model = inq.text(message="模型 ID", default=cfg.get(prefix + "model", "") if same else "",
                              keybindings=_KB).execute().strip()
-            key = inq.secret(message="Google Gemini API Key（留空保留原密钥）", keybindings=_KB).execute().strip()
-            key = key or cfg.get("video_gemini_api_key", "")
-            settings = VideoSettings("gemini", "generateContent", model=model, api_key=key)
-            values.update(video_gemini_model=model, video_gemini_api_key=key)
-        elif deployment != "grid":
-            prefix = f"video_{deployment}_"
-            from app.video_providers.gateway import Gateway, normalize_url
-
-            protocol = select("API 协议", [
-                ("自动 · Chat / Responses，抽帧 + 字幕", "auto"),
-                ("Chat Completions · 抽帧 + 字幕", "frames"),
-                ("Responses · 抽帧 + 字幕", "responses"),
-                ("Chat Completions · 仅字幕", "text"),
-                ("Responses · 仅字幕", "responses_text"),
-                ("Chat Completions · 原生视频 video_url", "video_url"),
-                ("WeMM · video_url.use_audio", "wemm")],
-                cfg.get(prefix + "protocol", "auto"))
-            default = "http://127.0.0.1:8000/v1" if deployment == "local" else ""
-            url = inq.text(message="API 地址（站点根地址自动补 /v1，无凭证）",
-                           default=cfg.get(prefix + "base_url", default), keybindings=_KB).execute().strip()
-            url = normalize_url(url)
-            same = url == cfg.get(prefix + "base_url")
-            key = inq.secret(message="API Key（留空保留同地址的密钥，输入 - 清除）",
-                             keybindings=_KB).execute().strip()
-            key = "" if key == "-" else key or (cfg.get(prefix + "api_key", "") if same else "")
-            model = None
-            if protocol not in ("wemm", "video_url") and inq.confirm(
-                message="用此地址和密钥读取 /models 供选择？也可手填任意模型 ID",
-                default=True, keybindings=_KB,
-            ).execute():
-                options = Gateway(VideoSettings(deployment,protocol,url,"list",key)).models()
-                if options:
-                    current_model = cfg.get(prefix + "model") if same else None
-                    model = select("选择模型（列表不代表支持图片）",
-                                   [(name,name) for name in options]+[("手动输入模型 ID","")],
-                                   current_model if current_model in options else options[0])
-                else:
-                    print("未取得模型列表，请检查密钥或手动填写模型 ID。", file=sys.stdout)
-            if not model:
-                model = inq.text(message="模型 ID（支持中转站别名）", default=cfg.get(prefix + "model", "") if same else "",
-                                 keybindings=_KB).execute().strip()
-            settings = VideoSettings(deployment, protocol, url, model, key)
-            values.update({prefix + k: getattr(settings, k) for k in ("base_url", "model", "protocol", "api_key")})
-        if deployment != "grid":
-            sent = "字幕或转写和问题" if settings.text_only else (
-                "抽取的画面、对应字幕和问题" if settings.gateway else "视频片段和问题（含可用原声）")
-            if deployment in ("remote", "gemini") and not inq.confirm(
-                message=f"允许将{sent}发送到此服务？含本地文件，质量模式会覆盖全片",
-                default=False, keybindings=_KB,
-            ).execute():
-                return
-            if inq.confirm(message="用合成素材测试所选协议？可能消耗 API 额度", default=False, keybindings=_KB).execute():
-                from app.services.video_analysis import test_connection
-
-                detected = test_connection(settings)
-                if settings.protocol == "auto" and detected in ("text", "responses_text"):
-                    if not inq.confirm(message="此通道拒绝图片，文字请求成功。保存为仅字幕模式？",
-                                       default=True, keybindings=_KB).execute():
-                        return
-                    values[f"video_{deployment}_protocol"] = detected
-                elif settings.protocol == "auto" and detected == "responses":
-                    # Reuse the verified endpoint instead of first hitting an unsupported one on each task.
-                    values[f"video_{deployment}_protocol"] = "responses"
-                print(f"✓ 接口测试通过（{detected or settings.protocol}）", file=sys.stdout)
-        current = resolve_int_config("video_interval", "VIDEONOTE_VIDEO_INTERVAL", 6)
-        interval = inq.text(message="拼图抽帧间隔（秒）", default=str(current), keybindings=_KB).execute()
-        values["video_interval"] = max(1, int(interval or current))
-    except (ValueError, RuntimeError, OSError) as exc:
-        print(f"配置未保存，{exc}", file=sys.stdout)
-        return
+        settings = VideoSettings(deployment, protocol, url, model, key)
+        values.update({prefix + k: getattr(settings, k) for k in ("base_url", "model", "protocol", "api_key")})
+    if deployment != "grid":
+        sent = "字幕或转写和问题" if settings.text_only else (
+            "抽取的画面、对应字幕和问题" if settings.gateway else "视频片段和问题（含可用原声）")
+        if active_dashboard() and deployment in ("remote", "gemini"):
+            _show_header("视频理解 · 远程授权")
+            ui_print("服务  " + (sanitize_url(settings.base_url) if deployment == "remote" else "Google Gemini"), file=sys.stdout)
+            ui_print(f"模型  {settings.model}", file=sys.stdout)
+        if deployment in ("remote", "gemini") and not inq.confirm(
+            message=f"允许发送{sent}？含本地文件，质量模式会覆盖全片。",
+            default=False, keybindings=_KB,
+        ).execute():
+            return False
+        test_prompt = ("用合成视频测试本地推理？" if deployment == "native"
+                       else "用合成素材测试所选协议？可能消耗 API 额度")
+        if active_dashboard():
+            _show_header("视频理解 · 测试引擎")
+        if inq.confirm(message=test_prompt, default=False, keybindings=_KB).execute():
+            detected = _test_video_connection(settings, "正在用合成素材测试…")
+            if settings.protocol == "auto" and detected in ("text", "responses_text"):
+                if not inq.confirm(message="此通道拒绝图片，文字请求成功。保存为仅字幕模式？",
+                                   default=True, keybindings=_KB).execute():
+                    return False
+                values[f"video_{deployment}_protocol"] = detected
+            elif settings.protocol == "auto" and detected == "responses":
+                # Reuse the verified endpoint instead of first hitting an unsupported one on each task.
+                values[f"video_{deployment}_protocol"] = "responses"
+            ui_print(f"✓ 推理测试通过（{detected or settings.protocol}）", file=sys.stdout)
+        else:
+            ui_print("推理状态：未测试。", file=sys.stdout)
     update_app_config(values)
-    print(f"✓ 已保存视频配置 {mode} / {deployment}", file=sys.stdout)
+    ui_print(f"{_GREEN}✓ 已保存视频配置。{_RESET}", file=sys.stdout)
+    return True
 
 
-def _wizard_other(inq) -> None:
-    try:
-        while True:
-            notes_dir = get_app_config().get("notes_dir") or os.environ.get("VIDEONOTE_NOTES_DIR") or "默认 note_results/{task_id}/"
-            video_config = get_app_config()
-            vu_mode = video_config.get("media_mode", "auto")
-            vu_deployment = video_config.get("video_deployment", "grid")
-            vu_int = resolve_int_config("video_interval", "VIDEONOTE_VIDEO_INTERVAL", 6)
-            cm_on = bool(get_app_config().get("include_comments", False))
-            cm_lim = resolve_int_config("comments_limit", "VIDEONOTE_COMMENTS_LIMIT", 20)
-            st_style = get_app_config().get("default_style") or "detailed"
-            ss_on = bool(get_app_config().get("default_screenshot", False))
-            ad_on = True if get_app_config().get("agent_direct") is None else bool(get_app_config().get("agent_direct"))
-            _show_header("④ 其他")
-            pick = inq.select(
-                message="选择要配置的项（← 返回）",
-                choices=[
-                    {"name": f"MLLM供应商（{_llm_status_text()}）", "value": "llm"},
-                    {"name": f"默认笔记位置（{notes_dir}）", "value": "notes"},
-                    {"name": f"视频理解与素材策略（{vu_mode} / {vu_deployment} / {vu_int}s）", "value": "video"},
-                    {"name": f"评论/弹幕整合默认（{'开' if cm_on else '关'} / {cm_lim}条）", "value": "comments"},
-                    {"name": f"笔记默认（风格 {st_style} / 截图 {'开' if ss_on else '关'} / AGENT直接写 {'开' if ad_on else '关'}）", "value": "note-default"},
-                    {"name": f"导出格式默认（生成后自动导出：{_format_list_display(get_app_config().get('default_export_formats'))}）", "value": "export-default"},
-                    {"name": "← 返回主菜单", "value": "back"},
-                ],
-                keybindings=_KB,
-            ).execute()
-            if pick == "back":
-                return
+def _positive_int(inq, label, current):
+    value = inq.text(message=label, default=str(current), keybindings=_KB).execute().strip()
+    if not value.isdecimal() or int(value) < 1:
+        raise ValueError("请输入大于 0 的整数")
+    return int(value)
+
+
+def _choose_setting(inq, label, items, current):
+    return inq.select(message=label, choices=[{"name": name, "value": key} for key, name in items.items()],
+                      default=current if current in items else None, keybindings=_KB).execute()
+
+
+def _video_menu(inq):
+    from videonote_mcp.video_config import video_settings
+
+    notice = ""
+    current = "engine"
+    devices = {"auto": "自动选择", "gpu": "仅 GPU", "cpu": "仅 CPU"}
+    while True:
+        _show_header("视频理解")
+        cfg = get_app_config()
+        interval = resolve_int_config("video_interval", "VIDEONOTE_VIDEO_INTERVAL", 6)
+        device = cfg.get("video_native_device", "auto")
+        status = _video_status(cfg)
+        strategy, _, engine = status.partition(" / ")
+        if not engine:
+            ui_print(f"  {status}", file=sys.stdout)
+            strategy, engine = "待检查", "待检查"
+        if os.getenv("VIDEONOTE_MEDIA_MODE") or os.getenv("VIDEONOTE_VIDEO_DEPLOYMENT"):
+            ui_print("  当前策略或引擎受环境变量控制。", file=sys.stdout)
+        if os.getenv("VIDEONOTE_WEMM_GPU_LAYERS") is not None:
+            ui_print("  VIDEONOTE_WEMM_GPU_LAYERS 优先于设备设置。", file=sys.stdout)
+        if (os.getenv("VIDEONOTE_MEDIA_MODE") or cfg.get("media_mode")) == "speed":
+            ui_print("  速度优先只读文字，不调用辅助模型。", file=sys.stdout)
+        ui_print("助手能看视频时直接分析。只能看图或文字时，由辅助模型看视频。", file=sys.stdout)
+        if notice:
+            ui_print(notice, file=sys.stdout)
+        choices = [
+            menu_item("辅助模型", "engine", engine,
+                      hint="可选 WeMM、Gemini 或支持视频的 API。远程调用可能收费。"),
+            menu_item("素材策略", "mode", strategy, hint="决定何时只读文字，何时还需要看画面。"),
+            menu_item("计算设备", "device", "WeMM · " + devices.get(str(device), "自动"),
+                      hint="仅影响本地 WeMM。不确定时选「自动选择」。"),
+            menu_item("抽帧间隔", "interval", f"{interval} 秒", hint="每隔几秒截一张图。间隔越短，截图越多。"),
+        ]
+        if (os.getenv("VIDEONOTE_VIDEO_DEPLOYMENT") or cfg.get("video_deployment", "grid")) != "grid":
+            choices.append(menu_item("测试辅助模型", "test"))
+        choices.append(menu_item("返回","back"))
+        try:
+            pick = inq.select(message="选择设置", choices=choices, default=current, keybindings=_KB).execute()
+        except KeyboardInterrupt:
+            return
+        if pick == "back":
+            return
+        current, notice = pick, ""
+        try:
+            if pick == "engine":
+                _show_header("视频理解 · 辅助模型")
+                _wizard_video(inq)
+                _press_any_key()
+                continue
+            if pick == "mode":
+                _show_header("视频理解 · 素材策略")
+                mode = inq.select(message="选择策略", choices=[
+                    menu_item("自动判断", "auto", "按问题选取素材", hint="日常使用选这项，需要时再看画面。"),
+                    menu_item("速度优先", "speed", "只读取文字", hint="适合听讲座、整理访谈，会跳过画面。"),
+                    menu_item("质量优先", "quality", "获取音视频", hint="适合看板书或操作演示，可能下载完整视频。"),
+                ], default=cfg.get("media_mode", "auto"), keybindings=_KB).execute()
+                update_app_config({"media_mode": mode, "video_understanding": False})
+            elif pick == "device":
+                _show_header("视频理解 · 计算设备")
+                ui_print("  仅用于本地 WeMM。自动模式在 GPU 不可用时改用 CPU。", file=sys.stdout)
+                selected = _choose_setting(inq,"选择设备", {
+                    "auto": "自动选择",
+                    "gpu": "仅 GPU",
+                    "cpu": "仅 CPU",
+                }, device)
+                set_app_config("video_native_device", selected)
+                notice = "✓ 已保存设备偏好，使用本地 WeMM 时生效。"
+            elif pick == "interval":
+                set_app_config("video_interval", _positive_int(inq, "抽帧间隔 · 秒", interval))
+            elif pick == "test":
+                try:
+                    settings = video_settings(cfg)
+                except ValueError as exc:
+                    failure = CheckResult("✗ 配置待检查", sanitize_error_text(exc))
+                    notice = run_check("测试辅助模型", "正在检查模型设置…", lambda: failure)
+                    continue
+                if settings.deployment in ("remote","gemini") and not inq.confirm(
+                    message="发送合成素材测试？可能消耗 API 额度", default=False, keybindings=_KB,
+                ).execute():
+                    continue
+                notice = _test_video_connection(settings, "正在测试辅助模型…", standalone=True)
+                continue
+            notice = notice or "✓ 已保存"
+        except KeyboardInterrupt:
+            notice = "已取消，设置未更改。"
+        except (ValueError, RuntimeError, OSError) as exc:
+            notice = f"操作失败 · {sanitize_error_text(exc)}"
+
+
+_NOTE_STYLES = {
+    "minimal": "精简", "detailed": "详细", "academic": "学术", "tutorial": "教程",
+    "xiaohongshu": "小红书", "life_journal": "生活记录", "task_oriented": "任务导向",
+    "business": "商务", "meeting_minutes": "会议纪要",
+}
+
+
+def _notes_menu(inq):
+    current, notice = "writer", ""
+    while True:
+        cfg = get_app_config()
+        style = cfg.get("default_style") or os.getenv("VIDEONOTE_DEFAULT_STYLE") or "detailed"
+        screenshot = resolve_bool_config("default_screenshot", "VIDEONOTE_DEFAULT_SCREENSHOT", False)
+        direct = cfg.get("agent_direct") is not False
+        comments = resolve_bool_config("include_comments", "VIDEONOTE_INCLUDE_COMMENTS", False)
+        limit = resolve_int_config("comments_limit", "VIDEONOTE_COMMENTS_LIMIT", 20)
+        path = cfg.get("notes_dir") or os.getenv("VIDEONOTE_NOTES_DIR") or "任务目录"
+        exports = resolve_default_export_formats()
+        _show_header("笔记与导出")
+        if notice:
+            ui_print(notice, file=sys.stdout)
+        choices = [
+            menu_item("写作方式", "writer", "当前 Agent" if direct else "总结模型",
+                      hint="让当前对话助手写笔记，无需另配总结模型。"),
+            menu_item("总结模型", "llm", _llm_status_text(), hint="想用单独的模型写笔记时，再来这里配置。"),
+            menu_item("笔记风格", "style", _NOTE_STYLES.get(style, style)),
+            menu_item("插入截图", "screenshot", "开" if screenshot else "关"),
+            menu_item("评论与弹幕", "comments", f"开 · {limit} 条评论" if comments else "关"),
+            menu_item("保存位置", "directory", path),
+            menu_item("自动导出", "export", _format_list_display(exports),
+                      hint="需要字幕文件时，可选 SRT 或 WebVTT。"),
+            menu_item("返回", "back"),
+        ]
+        try:
+            pick = inq.select(message="选择设置", choices=choices, default=current, keybindings=_KB).execute()
+        except KeyboardInterrupt:
+            return
+        if pick == "back":
+            return
+        current, notice = pick, ""
+        try:
             if pick == "llm":
                 _wizard_llm(inq)
-            elif pick == "notes":
-                cur = get_app_config().get("notes_dir") or "（默认）"
-                _show_header("默认笔记位置")
-                new_dir = inq.text(message=f"当前：{cur}。输入新目录（留空=保持默认）", keybindings=_KB).execute()
-                if new_dir:
-                    set_app_config("notes_dir", new_dir)
-                    print(f"{_GREEN}✓ 已保存默认笔记位置：{new_dir}{_RESET}", file=sys.stdout)
-            elif pick == "video":
-                _wizard_video(inq)
+                continue
+            if pick == "writer":
+                writer = inq.select(message="谁来写笔记", choices=[
+                    menu_item("当前 Agent", "agent", "用正在对话的助手"),
+                    menu_item("总结模型", "model", "使用另配的模型"),
+                ], default="agent" if direct else "model", keybindings=_KB).execute()
+                set_app_config("agent_direct", writer=="agent")
+            elif pick == "style":
+                set_app_config("default_style", _choose_setting(inq, "笔记风格", _NOTE_STYLES, style))
+            elif pick == "screenshot":
+                on = inq.confirm(message="默认插入截图？速度优先时跳过", default=screenshot, keybindings=_KB).execute()
+                set_app_config("default_screenshot", bool(on))
             elif pick == "comments":
-                _show_header("评论/弹幕整合默认")
-                print(f"{_DIM}把弹幕+评论区观点整合进笔记（需 B 站 SESSDATA；没配则评论拿不到，任务不阻断）。{_RESET}", file=sys.stdout)
-                cur_on = bool(get_app_config().get("include_comments", False))
-                cur_lim = resolve_int_config("comments_limit", "VIDEONOTE_COMMENTS_LIMIT", 20)
-                on = inq.confirm(message="默认整合弹幕+评论区观点？", default=cur_on, keybindings=_KB).execute()
-                set_app_config("include_comments", bool(on))
-                lim = inq.text(message=f"评论条数（当前 {cur_lim}，默认 20）", keybindings=_KB).execute()
-                if lim:
-                    try:
-                        lim = max(1, int(lim))
-                    except ValueError:
-                        lim = 20
-                    set_app_config("comments_limit", lim)
+                on = inq.confirm(message="加入 B 站评论与弹幕？需要登录", default=comments, keybindings=_KB).execute()
+                values = {"include_comments": bool(on)}
+                if on:
+                    values["comments_limit"] = _positive_int(inq,"最多读取的评论条数",limit)
+                update_app_config(values)
+            elif pick == "directory":
+                _show_header("笔记与导出 · 保存位置")
+                ui_print(f"当前保存位置  {path}", file=sys.stdout)
+                ui_print("留空保留原位置，输入 - 恢复默认。", file=sys.stdout)
+                folder = inq.text(message="新目录", keybindings=_KB).execute().strip()
+                if not folder:
+                    continue
+                if folder == "-":
+                    remove_app_config("notes_dir")
                 else:
-                    lim = cur_lim
-                print(f"{_GREEN}✓ 已保存评论/弹幕整合默认：{'开' if on else '关'} / {lim}条{_RESET}", file=sys.stdout)
-                print(f"{_DIM}需 SESSDATA（`videonote login bilibili`），没配则评论拿不到。{_RESET}", file=sys.stdout)
-            elif pick == "note-default":
-                _show_header("笔记默认")
-                print(f"{_DIM}不传 style / screenshot 参数时用这里的默认值；AGENT 直接写笔记绕过配置的 LLM。{_RESET}", file=sys.stdout)
-                style_map = [
-                    ("minimal", "minimal 精简"),
-                    ("detailed", "detailed 详细"),
-                    ("academic", "academic 学术"),
-                    ("tutorial", "tutorial 教程"),
-                    ("xiaohongshu", "xiaohongshu 小红书"),
-                    ("life_journal", "life_journal 生活向"),
-                    ("task_oriented", "task_oriented 任务导向"),
-                    ("business", "business 商业风格"),
-                    ("meeting_minutes", "meeting_minutes 会议纪要"),
-                ]
-                cur_style = get_app_config().get("default_style") or "detailed"
-                style = inq.select(
-                    message=f"默认笔记风格（当前 {cur_style}）",
-                    choices=[{"name": n, "value": v} for v, n in style_map],
-                    default=cur_style,
-                    keybindings=_KB,
-                ).execute()
-                set_app_config("default_style", style)
-                ss = inq.confirm(
-                    message="默认开启截图？",
-                    default=bool(get_app_config().get("default_screenshot", False)),
-                    keybindings=_KB,
-                ).execute()
-                set_app_config("default_screenshot", bool(ss))
-                _ad_cur = get_app_config().get("agent_direct")
-                ad = inq.confirm(
-                    message="笔记由当前对话 Agent 写（推荐；仅当 Agent 无法看图才走配置 LLM）？",
-                    default=True if _ad_cur is None else bool(_ad_cur),
-                    keybindings=_KB,
-                ).execute()
-                set_app_config("agent_direct", bool(ad))
-                print(f"{_GREEN}✓ 已保存笔记默认：风格 {style} / 截图 {'开' if ss else '关'} / AGENT直接写 {'开' if ad else '关'}{_RESET}", file=sys.stdout)
-            elif pick == "export-default":
-                _show_header("导出格式默认")
-                print(f"{_DIM}笔记/素材任务成功后，自动把转写导出为这些格式（确定性渲染，不耗 LLM）。srt/vtt 是字幕文件，json 是结构化转写。{_RESET}", file=sys.stdout)
-                cur = get_app_config().get("default_export_formats") or []
-                choices = [
-                    {"name": "srt（字幕，标准 SubRip）", "value": "srt"},
-                    {"name": "vtt（字幕，WebVTT）", "value": "vtt"},
-                    {"name": "json（结构化转写）", "value": "json"},
-                ]
+                    set_app_config("notes_dir", folder)
+            elif pick == "export":
+                formats = {"srt": "SRT 字幕", "vtt": "WebVTT 字幕", "json": "JSON 结构化转写"}
                 picked = inq.checkbox(
-                    message="选择导出格式（空格勾选，留空 = 不自动导出）",
-                    choices=[{"name": c["name"], "value": c["value"], "checked": c["value"] in cur} for c in choices],
+                    message="自动导出 · 全部取消即可关闭",
+                    choices=[{"name": name, "value": key, "enabled": key in exports} for key,name in formats.items()],
                     keybindings=_KB,
                 ).execute()
                 if picked:
                     set_app_config("default_export_formats", list(picked))
-                    print(f"{_GREEN}✓ 已保存导出格式默认：{','.join(picked)}{_RESET}", file=sys.stdout)
                 else:
                     remove_app_config("default_export_formats")
-                    print(f"{_YELLOW}⚠ 已清除导出格式默认（任务成功不再自动导出）{_RESET}", file=sys.stdout)
-    except KeyboardInterrupt:
-        return  # 左键/Ctrl-C → 返回主菜单
+                    if resolve_default_export_formats():
+                        notice = "已清除本地偏好，当前使用环境变量指定的导出格式。"
+            notice = notice or "✓ 已保存"
+        except KeyboardInterrupt:
+            notice = "已取消，设置未更改。"
+        except (ValueError, RuntimeError, OSError) as exc:
+            notice = f"未保存 · {exc}"
 
 
 def _wizard_data(inq) -> None:
-    """setup ⑤ 任务管理：查看任务列表 / 清理单任务 / 全局清理。"""
+    """setup 任务管理：查看任务列表 / 清理单任务 / 全局清理。"""
+    current = "list"
     try:
         while True:
-            _show_header("⑤ 任务管理")
+            _show_header("任务管理")
             pick = inq.select(
-                message="选择操作（← 返回）",
+                message="选择操作",
                 choices=[
-                    {"name": "浏览任务（查看笔记、来源与素材）", "value": "list"},
-                    {"name": "清理单个任务", "value": "cleanup-one"},
-                    {"name": "全局清理（清空所有任务产物）", "value": "cleanup-all"},
-                    {"name": "← 返回主菜单", "value": "back"},
+                    {"name": "浏览任务", "value": "list"},
+                    {"name": "清理任务", "value": "cleanup-one"},
+                    {"name": "全部清理", "value": "cleanup-all"},
+                    {"name": "返回", "value": "back"},
                 ],
-                keybindings=_KB,
+                default=current, keybindings=_KB,
             ).execute()
             if pick == "back":
                 return
-            if pick == "list":
-                _wizard_data_list(inq)
-            elif pick == "cleanup-one":
-                _wizard_data_cleanup_one(inq)
-            else:
-                _wizard_data_cleanup_all(inq)
+            current = pick
+            try:
+                if pick == "list":
+                    _wizard_data_list(inq)
+                elif pick == "cleanup-one":
+                    _wizard_data_cleanup_one(inq)
+                else:
+                    _wizard_data_cleanup_all(inq)
+            except KeyboardInterrupt:
+                continue
     except KeyboardInterrupt:
         return
 
@@ -1169,12 +1559,13 @@ def _wizard_data_list(inq) -> None:
     from app.utils.task_manifest import get_note_dir
     from videonote_mcp.task_details import status_label
 
+    current = None
     try:
         while True:
             tasks = _list()
-            _show_header("任务列表 · 回车查看详情")
+            _show_header("任务列表")
             if not tasks:
-                print(f"{_DIM}暂无任务记录（尚未生成过笔记/素材）{_RESET}", file=sys.stdout)
+                ui_print(f"{_DIM}暂无任务记录（尚未生成过笔记/素材）{_RESET}", file=sys.stdout)
                 _press_any_key()
                 return
             choices = []
@@ -1190,11 +1581,12 @@ def _wizard_data_list(inq) -> None:
                 created = (task.get("created_at") or "")[:16].replace("T", " ")
                 choices.append({"name": f"[{status_label(state)}] {title}  · {created}  · {tid[:8]}", "value": tid})
             choices.extend([
-                {"name": "↻ 刷新任务列表", "value": "refresh"},
-                {"name": "← 返回任务管理", "value": "back"},
+                {"name": "刷新", "value": "refresh"},
+                {"name": "返回", "value": "back"},
             ])
-            print(f"{_DIM}共 {len(tasks)} 个任务 · ↑↓ 选择，回车查看笔记、原始来源和素材{_RESET}", file=sys.stdout)
-            pick = _task_select(inq, "选择任务（← 返回）", choices)
+            ui_print(f"{_DIM}共 {len(tasks)} 个任务 · 回车查看笔记、原始来源和素材{_RESET}", file=sys.stdout)
+            pick = _task_select(inq, "选择任务", choices, default=current)
+            current = pick
             if pick == "back":
                 return
             if pick == "refresh":
@@ -1204,25 +1596,25 @@ def _wizard_data_list(inq) -> None:
                 try:
                     _wizard_task_detail(inq, task)
                 except ValueError as exc:
-                    print(f"{_YELLOW}{exc}{_RESET}", file=sys.stdout)
+                    ui_print(f"{_YELLOW}{exc}{_RESET}", file=sys.stdout)
                     _press_any_key()
     except KeyboardInterrupt:
         return
 
 
-def _task_select(inq, message: str, choices: list[dict]):
+def _task_select(inq, message: str, choices: list[dict], default=None):
     """Task navigation also works in setup's plain-text fallback."""
     if inq is not None:
-        return inq.select(message=message, choices=choices, keybindings=_KB).execute()
+        return inq.select(message=message, choices=choices, default=default, keybindings=_KB).execute()
     for index, choice in enumerate(choices, 1):
-        print(f"  {index}) {choice['name']}", file=sys.stdout)
+        ui_print(f"  {index}) {choice['name']}", file=sys.stdout)
     while True:
         value = _ask(f"{message}（序号，0/q 返回）", default="0")
         if value.lower() in ("0", "q"):
             return "back"
         if value.isdigit() and 1 <= int(value) <= len(choices):
             return choices[int(value) - 1]["value"]
-        print("请输入列表中的序号。", file=sys.stdout)
+        ui_print("请输入列表中的序号。", file=sys.stdout)
 
 
 def _task_preview(inq, title: str, content: str) -> None:
@@ -1240,14 +1632,14 @@ def _task_preview(inq, title: str, content: str) -> None:
     try:
         while True:
             _show_header(f"{title} · {index + 1}/{len(pages)} 页")
-            print("\n".join(pages[index]), file=sys.stdout)
+            ui_print("\n".join(pages[index]), file=sys.stdout)
             choices = []
             if index + 1 < len(pages):
-                choices.append({"name": "下一页 →", "value": "next"})
+                choices.append({"name": "下一页", "value": "next"})
             if index:
-                choices.append({"name": "← 上一页", "value": "prev"})
-            choices.append({"name": "← 返回任务详情", "value": "back"})
-            pick = _task_select(inq, "阅读操作（← 返回详情）", choices)
+                choices.append({"name": "上一页", "value": "prev"})
+            choices.append({"name": "返回", "value": "back"})
+            pick = _task_select(inq, "翻页", choices)
             if pick == "back":
                 return
             index += 1 if pick == "next" else -1
@@ -1265,67 +1657,69 @@ def _wizard_task_detail(inq, task: dict) -> None:
         transcript_text,
     )
 
+    current = None
     try:
         while True:
             detail = read_task_details(task, get_note_dir())
             _show_header("任务详情")
-            print(f"{_CYAN}{detail['title']}{_RESET}", file=sys.stdout)
-            print(f"  任务 ID：{detail['task_id']}", file=sys.stdout)
-            print(f"  任务类型：{KIND_LABELS.get(detail['kind'], '旧任务（类型未记录）')}", file=sys.stdout)
+            ui_print(f"{_CYAN}{detail['title']}{_RESET}", file=sys.stdout)
+            ui_print(f"  任务 ID：{detail['task_id']}", file=sys.stdout)
+            ui_print(f"  任务类型：{KIND_LABELS.get(detail['kind'], '旧任务（类型未记录）')}", file=sys.stdout)
             state = detail["status"]
             suffix = "（索引记录，磁盘状态不可用）" if detail["status_from_index"] else ""
-            print(f"  状态：{status_label(state)} [{state}]{suffix}", file=sys.stdout)
+            ui_print(f"  状态：{status_label(state)} [{state}]{suffix}", file=sys.stdout)
             if detail["message"]:
-                print(f"  处理信息：{detail['message']}", file=sys.stdout)
-            print(f"  创建时间：{detail['created_at'].replace('T', ' ') or '未记录'}", file=sys.stdout)
-            print(f"  来源平台：{detail['platform'] or '未记录'}", file=sys.stdout)
-            print(f"  原始来源：{detail['source'] or '旧任务未记录来源；可查看原始音视频文件'}", file=sys.stdout)
+                ui_print(f"  处理信息：{detail['message']}", file=sys.stdout)
+            ui_print(f"  创建时间：{detail['created_at'].replace('T', ' ') or '未记录'}", file=sys.stdout)
+            ui_print(f"  来源平台：{detail['platform'] or '未记录'}", file=sys.stdout)
+            ui_print(f"  原始来源：{detail['source'] or '旧任务未记录来源；可查看原始音视频文件'}", file=sys.stdout)
             if detail["source_hint"]:
-                print(f"  {detail['source_hint']}", file=sys.stdout)
+                ui_print(f"  {detail['source_hint']}", file=sys.stdout)
             if detail["video_id"]:
-                print(f"  视频 ID：{detail['video_id']}", file=sys.stdout)
+                ui_print(f"  视频 ID：{detail['video_id']}", file=sys.stdout)
             if isinstance(detail["duration"], (int, float)) and detail["duration"] >= 0:
-                print(f"  原始时长：{detail['duration']:g} 秒", file=sys.stdout)
-            print(f"  任务目录：{detail['task_dir']}", file=sys.stdout)
-            print(f"\n{_YELLOW}生成结果{_RESET}", file=sys.stdout)
+                ui_print(f"  原始时长：{detail['duration']:g} 秒", file=sys.stdout)
+            ui_print(f"  任务目录：{detail['task_dir']}", file=sys.stdout)
+            ui_print(f"\n{_YELLOW}生成结果{_RESET}", file=sys.stdout)
             if detail["markdown"]:
                 for path in detail["note_paths"]:
-                    print(f"  笔记文件：{path}", file=sys.stdout)
+                    ui_print(f"  笔记文件：{path}", file=sys.stdout)
                 if not detail["note_paths"]:
-                    print("  笔记文件已缺失，仍可预览结果中保存的内容。", file=sys.stdout)
+                    ui_print("  笔记文件已缺失，仍可预览结果中保存的内容。", file=sys.stdout)
                 snippet = "\n".join(line[:110] for line in detail["markdown"].splitlines()[:6])
-                print(f"{_DIM}{snippet}{_RESET}", file=sys.stdout)
+                ui_print(f"{_DIM}{snippet}{_RESET}", file=sys.stdout)
             elif detail["kind"] == "material":
-                print("  此任务准备转写与素材，供 Agent 撰写笔记；任务本身不生成最终笔记。", file=sys.stdout)
+                ui_print("  此任务准备转写与素材，供 Agent 撰写笔记；任务本身不生成最终笔记。", file=sys.stdout)
             elif state in ("FAILED", "CANCELLED"):
-                print("  未生成可用笔记；下方可查看已保留的转写与素材。", file=sys.stdout)
+                ui_print("  未生成可用笔记；下方可查看已保留的转写与素材。", file=sys.stdout)
             elif state in ("PENDING", "PARSING", "DOWNLOADING", "TRANSCRIBING", "SUMMARIZING", "FORMATTING", "SAVING"):
-                print("  暂无可用笔记，处理期间可刷新查看新产物。", file=sys.stdout)
+                ui_print("  暂无可用笔记，处理期间可刷新查看新产物。", file=sys.stdout)
             else:
-                print("  暂无笔记文件或内容，可能已清理；可查看其余产物。", file=sys.stdout)
+                ui_print("  暂无笔记文件或内容，可能已清理；可查看其余产物。", file=sys.stdout)
             transcript = detail["transcript"]
             if detail["has_transcript"]:
-                print(f"  转写：{len(transcript.get('segments') or [])} 个片段"
+                ui_print(f"  转写：{len(transcript.get('segments') or [])} 个片段"
                       f" · 语言 {transcript.get('language') or '未记录'}"
                       + (" · 内容已截断" if transcript.get("truncated") else ""), file=sys.stdout)
             else:
-                print("  转写：尚未生成或已清理", file=sys.stdout)
-            print(f"  素材与产物：{len(detail['files'])} 个文件（含音视频、帧图、字幕等）", file=sys.stdout)
+                ui_print("  转写：尚未生成或已清理", file=sys.stdout)
+            ui_print(f"  素材与产物：{len(detail['files'])} 个文件（含音视频、帧图、字幕等）", file=sys.stdout)
             for warning in detail["warnings"]:
-                print(f"{_YELLOW}⚠ {warning}{_RESET}", file=sys.stdout)
+                ui_print(f"{_YELLOW}⚠ {warning}{_RESET}", file=sys.stdout)
             choices = []
             if detail["markdown"]:
-                choices.append({"name": "阅读生成的笔记", "value": "note"})
+                choices.append({"name": "阅读笔记", "value": "note"})
             if detail["has_transcript"]:
-                choices.append({"name": "查看原始转写（时间轴）", "value": "transcript"})
+                choices.append({"name": "转写时间轴", "value": "transcript"})
             if detail["comments"]:
-                choices.append({"name": "查看评论与弹幕", "value": "comments"})
+                choices.append({"name": "评论与弹幕", "value": "comments"})
             choices.extend([
-                {"name": "查看原始音视频与产物文件", "value": "files"},
-                {"name": "↻ 刷新任务详情", "value": "refresh"},
-                {"name": "← 返回任务列表", "value": "back"},
+                {"name": "文件清单", "value": "files"},
+                {"name": "刷新", "value": "refresh"},
+                {"name": "返回", "value": "back"},
             ])
-            pick = _task_select(inq, "查看内容（← 返回列表）", choices)
+            pick = _task_select(inq, "查看内容", choices, default=current)
+            current = pick
             if pick == "back":
                 return
             if pick == "refresh":
@@ -1385,7 +1779,7 @@ def _wizard_data_cleanup_one(inq) -> None:
 
     tasks = _list()
     if not tasks:
-        print(f"{_DIM}暂无任务记录{_RESET}", file=sys.stdout)
+        ui_print(f"{_DIM}暂无任务记录{_RESET}", file=sys.stdout)
         _press_any_key()
         return
     choices = []
@@ -1395,13 +1789,13 @@ def _wizard_data_cleanup_one(inq) -> None:
         choices.append(
             {"name": f"{t['task_id'][:8]}  [{status[:8]}]  {title}", "value": t["task_id"]}
         )
-    choices.append({"name": "← 取消", "value": "back"})
-    tid = inq.select(message="选择要清理的任务（← 取消）", choices=choices, keybindings=_KB).execute()
+    choices.append({"name": "取消", "value": "back"})
+    tid = inq.select(message="选择要清理的任务", choices=choices, keybindings=_KB).execute()
     if tid == "back":
         return
 
     files = list_task_files(tid)
-    print(f"{_DIM}该任务占用：{len(files.get('existing', []))} 个文件/目录{_RESET}", file=sys.stdout)
+    ui_print(f"{_DIM}该任务占用：{len(files.get('existing', []))} 个文件/目录{_RESET}", file=sys.stdout)
     # 运行中任务守卫（#122 A6，与 MCP cleanup 单任务模式的拒绝行为对齐）：
     # 直接清理会删掉下载器/转写器正在写的目录。CLI 看不到 MCP 内存状态，
     # 以磁盘 status.json 为准；非终态要求用户显式确认（可能被 MCP 进程占用）。
@@ -1420,11 +1814,11 @@ def _wizard_data_cleanup_one(inq) -> None:
             default=False,
             keybindings=_KB,
         ).execute():
-            print(f"{_YELLOW}已取消清理（任务仍在运行）{_RESET}", file=sys.stdout)
+            ui_print(f"{_YELLOW}已取消清理（任务仍在运行）{_RESET}", file=sys.stdout)
             _press_any_key()
             return
     include_note = inq.confirm(
-        message="连最终笔记一起删？[n=保留笔记]",
+        message="连最终笔记一起删？选「否」保留笔记。",
         default=False,
         keybindings=_KB,
     ).execute()
@@ -1433,16 +1827,16 @@ def _wizard_data_cleanup_one(inq) -> None:
         default=False,
         keybindings=_KB,
     ).execute():
-        print(f"{_YELLOW}已取消清理{_RESET}", file=sys.stdout)
+        ui_print(f"{_YELLOW}已取消清理{_RESET}", file=sys.stdout)
         return
     r = cleanup_task_files(tid, include_note=include_note)
-    print(
+    ui_print(
         f"{_GREEN}✓ 已清理：删除 {len(r.get('deleted', []))} 项，"
         f"笔记{'保留' if r.get('note_kept') else '已删'}{_RESET}",
         file=sys.stdout,
     )
     for p in r.get("notes_kept_outside", []):
-        print(
+        ui_print(
             f"{_YELLOW}⚠ 数据目录外的便携笔记未删除（沙箱红线）：{p}{_RESET}",
             file=sys.stdout,
         )
@@ -1454,7 +1848,7 @@ def _wizard_data_cleanup_all(inq) -> None:
     from app.utils.task_manifest import cleanup_all_files
 
     _show_header("全局清理")
-    print(
+    ui_print(
         f"{_YELLOW}⚠ 将清空 note_results/（所有任务产物）、static/screenshots/、note_cache/。"
         f"logs/ 保留（运行日志不属任务产物）。{_RESET}",
         file=sys.stdout,
@@ -1466,7 +1860,7 @@ def _wizard_data_cleanup_all(inq) -> None:
         shown = ", ".join(t[:8] for t in running[:8])
         if len(running) > 8:
             shown += f" 等 {len(running)} 个"
-        print(
+        ui_print(
             f"{_YELLOW}⚠ {len(running)} 个任务状态未终态（可能仍在运行）：{shown}{_RESET}",
             file=sys.stdout,
         )
@@ -1475,7 +1869,7 @@ def _wizard_data_cleanup_all(inq) -> None:
             default=False,
             keybindings=_KB,
         ).execute():
-            print(f"{_YELLOW}已取消全局清理（任务仍在运行）{_RESET}", file=sys.stdout)
+            ui_print(f"{_YELLOW}已取消全局清理（任务仍在运行）{_RESET}", file=sys.stdout)
             _press_any_key()
             return
     include_config = inq.confirm(message="连 config/（LLM key / cookie）一起清？", default=False, keybindings=_KB).execute()
@@ -1494,7 +1888,7 @@ def _wizard_data_cleanup_all(inq) -> None:
         except Exception:
             incomplete = []
     if incomplete:
-        print(
+        ui_print(
             f"{_YELLOW}⚠ 检测到 {len(incomplete)} 个未完成的模型下载文件（.incomplete）——"
             "可能有模型正在下载中，删除 models/ 会打断下载。{_RESET}",
             file=sys.stdout,
@@ -1504,19 +1898,23 @@ def _wizard_data_cleanup_all(inq) -> None:
             default=False,
             keybindings=_KB,
         ).execute():
-            print(f"{_YELLOW}已取消全局清理（模型下载未完成）{_RESET}", file=sys.stdout)
+            ui_print(f"{_YELLOW}已取消全局清理（模型下载未完成）{_RESET}", file=sys.stdout)
             _press_any_key()
             return
     if not inq.confirm(message="确认全局清理？此操作不可撤销", default=False, keybindings=_KB).execute():
-        print(f"{_YELLOW}已取消全局清理{_RESET}", file=sys.stdout)
+        ui_print(f"{_YELLOW}已取消全局清理{_RESET}", file=sys.stdout)
         return
     cleanup_all_files(include_config=include_config, include_models=include_models)
-    print(f"{_GREEN}✓ 全局清理完成{_RESET}", file=sys.stdout)
+    ui_print(f"{_GREEN}✓ 全局清理完成{_RESET}", file=sys.stdout)
     _press_any_key()
 
 
 def _press_any_key() -> None:
     try:
+        view = active_dashboard()
+        if view:
+            view.select(message="操作结果", choices=[menu_item("返回", "back")]).execute()
+            return
         input("（按回车返回）", )
     except (EOFError, KeyboardInterrupt, OSError):
         pass
@@ -1564,250 +1962,6 @@ def _fallback_test_and_default(pid: str) -> None:
         print("   ⚠ 无效选择，未设置", file=sys.stdout)
 
 
-def _fallback_cookie_setup() -> None:
-    """纯文本模式的平台登录配置，和方向键向导使用同一套状态文案。"""
-    from app.services.cookie_manager import CookieConfigManager
-
-    mgr = CookieConfigManager()
-    print("\n③ 平台登录：", file=sys.stdout)
-    print("   状态仅表示本地已保存登录凭证；需要时可重新扫码或粘贴。", file=sys.stdout)
-    for i, platform in enumerate(_COOKIE_PLATFORMS, 1):
-        print(f"   {i}) {_cookie_platform_name(platform)}：{_cookie_status_text(mgr, platform)}", file=sys.stdout)
-    custom_idx = len(_COOKIE_PLATFORMS) + 1
-    print(f"   {custom_idx}) 其他平台（手动 Cookie）", file=sys.stdout)
-    sel = _ask(f"   选择平台 [1-{custom_idx}]，0 跳过", default="0")
-    if not sel.isdigit() or int(sel) == 0:
-        return
-    index = int(sel)
-    if 1 <= index <= len(_COOKIE_PLATFORMS):
-        platform = _COOKIE_PLATFORMS[index - 1]
-    elif index == custom_idx:
-        platform = _ask("   平台名", default="").strip()
-        if not platform:
-            return
-    else:
-        print("   ⚠ 无效选择，跳过平台登录配置", file=sys.stdout)
-        return
-
-    mgr = CookieConfigManager()
-    label = _cookie_platform_name(platform)
-    print(f"   当前状态：{_cookie_status_text(mgr, platform)}", file=sys.stdout)
-    action = _ask("   操作：1=手动输入 Cookie，2=清除登录态，0=返回", default="0")
-    if action == "1":
-        cookie = _ask_secret(f"   {label} Cookie 值（留空取消）")
-        if cookie:
-            mgr.set(platform, cookie)
-            print(f"   ✓ 已保存 {label} 的 Cookie（登录态已记录）", file=sys.stdout)
-        else:
-            print("   ⚠ 未保存（Cookie 为空）", file=sys.stdout)
-    elif action == "2":
-        if _ask(f"   确认清除 {label} 的登录态？[y/N]", default="N").lower() == "y":
-            mgr.delete(platform)
-            print(f"   ✓ 已清除 {label} 的登录态", file=sys.stdout)
-
-
-def _fallback_llm_setup() -> None:
-    """纯文本模式的 MLLM 供应商配置。"""
-    provs = ProviderService.get_all_providers_safe()
-    print(f"\nMLLM供应商（{_llm_status_text()}）：", file=sys.stdout)
-    if provs:
-        for i, p in enumerate(provs, 1):
-            dm = get_app_config().get(f"default_model:{p['id']}")
-            suffix = f"  默认={dm}" if dm else ""
-            print(f"   {i}) {p['id']}  key={'已填' if p['api_key'] else '空'}  {sanitize_url(p['base_url'])}{suffix}", file=sys.stdout)
-        sel = _ask("   选择要管理的 [1-%d]，0 跳过" % len(provs), default="0")
-        if sel.isdigit() and 1 <= int(sel) <= len(provs):
-            pid = provs[int(sel) - 1]["id"]
-            key = _ask_secret(f"   新的 API key（{pid}，留空不变）")
-            if key:
-                try:
-                    ProviderService.update_provider(pid, {"api_key": key})
-                    print(f"   ✓ 已更新 {pid} 的 key", file=sys.stdout)
-                except ValueError as e:
-                    print(f"   ✗ {e}", file=sys.stdout)
-            base_url = _ask(f"   新的 base_url（{pid}，留空不变）")
-            if base_url:
-                try:
-                    ProviderService.update_provider(pid, {"base_url": base_url})
-                except ValueError as e:
-                    print(f"   ✗ {e}", file=sys.stdout)
-            _fallback_test_and_default(pid)
-    if _ask("   新增中转站/自建供应商？[y/N]", default="N").lower() == "y":
-        name = _ask("   供应商名称", default="我的中转站")
-        base_url = _ask("   base_url")
-        key = _ask_secret("   API key")
-        if name and base_url and key:
-            new_id = ProviderService.add_provider(name=name, api_key=key, base_url=base_url, logo="custom", type_="custom")
-            print(f"   ✓ 已新增 → id={new_id}", file=sys.stdout)
-
-
-def _setup_cli_fallback() -> None:
-    """无 InquirerPy 时的纯文本兜底向导（同功能，输入编号选择）。"""
-    from videonote_mcp import __version__
-
-    print(f"=== VideoNote-MCP v{__version__} 配置（纯文本模式） ===", file=sys.stdout)
-
-    print("\n① Agent 客户端：", file=sys.stdout)
-    if _ask("   管理安装 / 启用平台？[y/N]", default="N").lower() == "y":
-        from videonote_mcp.client_management import wizard
-
-        wizard(Path(os.environ["VIDEONOTE_CONFIG_DIR"]))
-
-    print("\n② 语音转写引擎：", file=sys.stdout)
-    print("   1) fast-whisper  2) groq  3) bcut  4) kuaishou  5) mlx-whisper  6) funasr", file=sys.stdout)
-    t = _ask("   选择 [1-6]", default="1")
-    engines = ("fast-whisper", "groq", "bcut", "kuaishou", "mlx-whisper", "funasr")
-    eng = engines[int(t) - 1] if t.isdigit() and 1 <= int(t) <= 6 else "fast-whisper"
-    size = None
-    if eng in ("fast-whisper", "mlx-whisper"):
-        size = _ask("   模型尺寸（tiny/base/small/medium/large-v3/large-v3-turbo）", default="small")
-        if size not in _WHISPER_SIZES:
-            size = "small"
-    if eng == "funasr":
-        import importlib.util
-
-        if importlib.util.find_spec("funasr") is None:
-            print("   ⚠ 未装 funasr：`uvx --from ... --with funasr --with torch` 安装", file=sys.stdout)
-    TranscriberConfigManager().update_config(eng, size)
-    print(f"   ✓ 已切换 {eng} / {size}", file=sys.stdout)
-    if eng == "fast-whisper" and _ask(f"   下载 whisper-{size}？[y/N]", default="N").lower() == "y":
-        try:
-            _download_whisper(size)
-        except Exception as e:
-            print(f"   ⚠ 下载失败：{e}", file=sys.stdout)
-    print("   音频预处理：转写前把音频归一化为 16kHz mono wav，超长自动分块（零额外依赖）", file=sys.stdout)
-    cur_pre = bool(TranscriberConfigManager().get_config().get("enable_preprocess", False))
-    pre = _ask(f"   启用音频预处理？[y/N]（当前 {'开' if cur_pre else '关'}）", default="Y" if cur_pre else "N").lower() == "y"
-    TranscriberConfigManager().update_config(eng, enable_preprocess=bool(pre))
-    print(f"   ✓ 音频预处理：{'开' if pre else '关'}", file=sys.stdout)
-    print("   说话人分离：pyannote 给转写标说话人（重依赖：torch + HF_TOKEN + 模型授权）", file=sys.stdout)
-    cur_dia = bool(TranscriberConfigManager().get_config().get("diarization", False))
-    dia = _ask(f"   启用说话人分离？[y/N]（当前 {'开' if cur_dia else '关'}）", default="Y" if cur_dia else "N").lower() == "y"
-    if dia:
-        import importlib.util
-
-        if importlib.util.find_spec("pyannote") is None:
-            print("   ⚠ 未装 pyannote：`uvx --from ... --with pyannote.audio --with torch` 安装", file=sys.stdout)
-    TranscriberConfigManager().update_config(eng, diarization=bool(dia))
-    print(f"   ✓ 说话人分离：{'开' if dia else '关'}", file=sys.stdout)
-
-    _fallback_cookie_setup()
-
-    print("\n④ 其他：", file=sys.stdout)
-    _fallback_llm_setup()
-    print("   视频理解把画面按间隔抽帧发给多模态 LLM（需 qwen-vl / gpt-4o 等；会下载整个视频、比纯转写慢）", file=sys.stdout)
-    cur_on = bool(get_app_config().get("video_understanding", False))
-    cur_int = resolve_int_config("video_interval", "VIDEONOTE_VIDEO_INTERVAL", 6)
-    on = _ask(f"   默认开启视频理解？[y/N]（当前 {'开' if cur_on else '关'}）", default="N").lower() == "y"
-    set_app_config("video_understanding", bool(on))
-    iv = _ask(f"   帧间隔秒数（当前 {cur_int}，默认 6）", default=str(cur_int))
-    try:
-        iv = max(1, int(iv))
-    except ValueError:
-        iv = 6
-    set_app_config("video_interval", iv)
-    print(f"   ✓ 视频理解默认：{'开' if on else '关'} / {iv}s", file=sys.stdout)
-    print("   评论/弹幕整合默认：把弹幕+评论区观点整合进笔记（需 B 站 SESSDATA；没配则评论拿不到，任务不阻断）", file=sys.stdout)
-    cur_on = bool(get_app_config().get("include_comments", False))
-    cur_lim = resolve_int_config("comments_limit", "VIDEONOTE_COMMENTS_LIMIT", 20)
-    on = _ask(f"   默认整合弹幕+评论区观点？[y/N]（当前 {'开' if cur_on else '关'}）", default="N").lower() == "y"
-    set_app_config("include_comments", bool(on))
-    lim = _ask(f"   评论条数（当前 {cur_lim}，默认 20）", default=str(cur_lim))
-    try:
-        lim = max(1, int(lim))
-    except ValueError:
-        lim = 20
-    set_app_config("comments_limit", lim)
-    print(f"   ✓ 评论/弹幕整合默认：{'开' if on else '关'} / {lim}条", file=sys.stdout)
-    print("   需 SESSDATA（`videonote login bilibili`），没配则评论拿不到", file=sys.stdout)
-    print("   笔记默认：不传 style/screenshot 参数时用这里的默认值；AGENT 直接写笔记绕过配置的 LLM", file=sys.stdout)
-    _NOTE_STYLES = [
-        "minimal 精简",
-        "detailed 详细",
-        "academic 学术",
-        "tutorial 教程",
-        "xiaohongshu 小红书",
-        "life_journal 生活向",
-        "task_oriented 任务导向",
-        "business 商业风格",
-        "meeting_minutes 会议纪要",
-    ]
-    cur_style = get_app_config().get("default_style") or "detailed"
-    for i, s in enumerate(_NOTE_STYLES, 1):
-        print(f"     {i}) {s}", file=sys.stdout)
-    cur_idx = next((i for i, s in enumerate(_NOTE_STYLES, 1) if s.startswith(cur_style)), 2)
-    sel = _ask(f"   默认笔记风格（当前 {cur_style}）", default=str(cur_idx))
-    try:
-        i = int(sel)
-        style = _NOTE_STYLES[i - 1].split()[0] if 1 <= i <= len(_NOTE_STYLES) else "detailed"
-    except (ValueError, IndexError):
-        style = "detailed"
-    set_app_config("default_style", style)
-    cur_ss = bool(get_app_config().get("default_screenshot", False))
-    ss = _ask(f"   默认开启截图？[y/N]（当前 {'开' if cur_ss else '关'}）", default="Y" if cur_ss else "N").lower() == "y"
-    set_app_config("default_screenshot", bool(ss))
-    _ad_cur = get_app_config().get("agent_direct")
-    ad = _ask(
-        "   笔记由当前对话 Agent 写（仅当 Agent 无法看图才走配置 LLM）？[Y/n]",
-        default="Y" if _ad_cur is None or bool(_ad_cur) else "N",
-    ).lower() == "y"
-    set_app_config("agent_direct", bool(ad))
-    print(f"   ✓ 笔记默认：风格 {style} / 截图 {'开' if ss else '关'} / AGENT直接写 {'开' if ad else '关'}", file=sys.stdout)
-    print("   导出格式默认：任务成功后自动把转写导出为纯格式（确定性渲染，不耗 LLM）", file=sys.stdout)
-    print("     1) srt（字幕，标准 SubRip）  2) vtt（字幕，WebVTT）  3) json（结构化转写）", file=sys.stdout)
-    print("     输入逗号分隔编号，如 1,3；留空 = 不自动导出", file=sys.stdout)
-    cur_ex = get_app_config().get("default_export_formats") or []
-    _EXPORT_OPTS = ["srt", "vtt", "json"]
-    ex_sel = _ask(f"   选择导出格式（当前 {','.join(cur_ex) if cur_ex else '无'}）", default="")
-    if ex_sel.strip():
-        picked = []
-        for part in ex_sel.split(","):
-            part = part.strip()
-            if part.isdigit() and 1 <= int(part) <= 3:
-                picked.append(_EXPORT_OPTS[int(part) - 1])
-        if picked:
-            set_app_config("default_export_formats", picked)
-            print(f"   ✓ 已保存导出格式默认：{','.join(picked)}", file=sys.stdout)
-    elif cur_ex:
-        remove_app_config("default_export_formats")
-        print("   ✓ 已清除导出格式默认（任务成功不再自动导出）", file=sys.stdout)
-
-    print("\n⑤ 任务管理：", file=sys.stdout)
-    try:
-        from app.db.video_task_dao import list_tasks as _list_tasks
-
-        tasks = _list_tasks()
-        if not tasks:
-            print("   暂无任务记录（尚未生成过笔记/素材）", file=sys.stdout)
-        else:
-            _wizard_data_list(None)
-            tasks = _list_tasks()
-            print(f"   共 {len(tasks)} 个任务：", file=sys.stdout)
-            for i, t in enumerate(tasks, 1):
-                title = (t.get("title") or "（无标题）")[:40]
-                status = (t.get("status") or "")[:9]
-                print(f"     {i}) {t['task_id'][:8]}  [{status}]  {title}", file=sys.stdout)
-            sel = _ask(f"   清理哪个任务？[1-{len(tasks)}，0=跳过]", default="0")
-            if sel.isdigit() and 1 <= int(sel) <= len(tasks):
-                tid = tasks[int(sel) - 1]["task_id"]
-                include_note = _ask(f"   连最终笔记一起删？[y/N]（{tid[:8]}）", default="N").lower() == "y"
-                if _ask(f"   确认清理 {tid[:8]}？[y/N]", default="N").lower() == "y":
-                    from app.utils.task_manifest import cleanup_task_files
-
-                    r = cleanup_task_files(tid, include_note=include_note)
-                    print(f"   ✓ 已清理：删除 {len(r.get('deleted', []))} 项，笔记{'保留' if r.get('note_kept') else '已删'}", file=sys.stdout)
-    except Exception as e:
-        print(f"   ⚠ 读取任务列表失败：{e}", file=sys.stdout)
-    if _ask("   全局清理（清空所有任务产物）？[y/N]", default="N").lower() == "y":
-        from app.utils.task_manifest import cleanup_all_files
-
-        cleanup_all_files()
-        print("   ✓ 已全局清理", file=sys.stdout)
-
-    print("\n⑥ 关于与更新：", file=sys.stdout)
-    if _ask("   查看版本 / 检查更新 / 打开项目网址？[y/N]", default="N").lower() == "y":
-        _wizard_about()
-    print("\n=== 配置完成 ===", file=sys.stdout)
 
 
 def _providers_cli(argv) -> None:
@@ -2099,7 +2253,7 @@ def _verify_youtube_login(browser=None, cookie=None) -> str:
     走与下载器相同的代理/浏览器 headers 路径；网络问题（如代理未配）会误报，
     错误信息里说明可能性，由调用方提示用户区分。
     """
-    import socket
+    import logging
 
     import yt_dlp
 
@@ -2110,7 +2264,11 @@ def _verify_youtube_login(browser=None, cookie=None) -> str:
         cookie_string_to_netscape,
     )
 
-    opts: dict = {"quiet": True, "no_warnings": True, "skip_download": True}
+    opts: dict = {"quiet": True, "no_warnings": True, "skip_download": True, "socket_timeout": 25}
+    if active_dashboard():
+        # yt-dlp can still print errors in quiet mode. The caller displays the result.
+        opts["logger"] = logging.Logger("videonote.youtube.login")
+        opts["logger"].addHandler(logging.NullHandler())
     cookiefile = None
     if browser:
         opts["cookiesfrombrowser"] = (browser,)
@@ -2121,8 +2279,6 @@ def _verify_youtube_login(browser=None, cookie=None) -> str:
     _apply_proxy(opts)
     _apply_browser_headers(opts)
     _apply_js_challenge(opts)
-    # yt-dlp 无总超时参数：限 socket 层，避免网络悬挂拖住 login 命令
-    socket.setdefaulttimeout(25)
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info("https://www.youtube.com/watch?v=dQw4w9WgXcQ", download=False)
@@ -2132,7 +2288,6 @@ def _verify_youtube_login(browser=None, cookie=None) -> str:
     except Exception as e:  # noqa: BLE001 —— 上报 yt-dlp 原始错误，由调用方解读
         return f"{type(e).__name__}: {str(e)[:200]}"
     finally:
-        socket.setdefaulttimeout(None)
         if cookiefile:
             try:
                 import os as _os
@@ -2157,12 +2312,14 @@ def _login_youtube(args, exit_on_fail: bool = True) -> None:
     mgr = CookieConfigManager()
     if opts.browser:
         mgr.set_browser("youtube", opts.browser)
-        print(f"已配置读取 {opts.browser} 的登录态，正在实测验证（需要网络）…", file=sys.stdout)
-        err = _verify_youtube_login(browser=opts.browser)
+        err = run_with_status(f"正在验证 {opts.browser} 的 YouTube 登录态…",
+                              lambda: _verify_youtube_login(browser=opts.browser))
         if not err:
-            print(f"{_GREEN}✓ YouTube 登录态有效，已保存{_RESET}", file=sys.stdout)
+            ui_print(f"{_GREEN}✓ YouTube 登录态有效，已保存{_RESET}", file=sys.stdout)
             return
-        print(f"{_RED}✗ 验证失败: {err}{_RESET}", file=sys.stdout)
+        ui_print(f"{_RED}✗ 验证失败: {sanitize_error_text(err)}（已保存浏览器设置）{_RESET}", file=sys.stdout)
+        if active_dashboard():
+            return
         print("  可能原因：浏览器未登录 YouTube / 浏览器 cookie 读取受限（Safari 需解锁）", file=sys.stdout)
         print("  / 网络不通（检查 `videonote proxy list`）。也可改用 `videonote cookie set youtube '...'` 手动粘贴。", file=sys.stdout)
         if exit_on_fail:
@@ -2227,12 +2384,82 @@ def _tokens_from_xiaoyuzhou_response(resp, session) -> tuple:
     return access, refresh
 
 
+def _scan_login(platform):
+    """Keep QR creation, polling and browser cleanup on one worker thread."""
+    from threading import Event
+
+    view = active_dashboard()
+    if not view:
+        return _login_cli([platform], exit_on_fail=False)
+    cancel = Event()
+    try:
+        run_with_status(f"正在获取{_cookie_platform_name(platform)}登录二维码…",
+                        lambda: _login_cli([platform], exit_on_fail=False), cancel_event=cancel)
+    except KeyboardInterrupt:
+        view.add("已取消扫码登录。")
+    except Exception as exc:
+        view.add(f"⚠ 扫码登录失败，{sanitize_error_text(exc)}")
+    if cancel.is_set():
+        view.add("已取消扫码登录。")
+    elif not view.feedback:
+        view.add("⚠ 本次登录未完成，请重新扫码或手动输入登录信息。")
+
+
+def _login_message(text, *, file):
+    """Keep login results on the platform page without echoing private response data."""
+    view = active_dashboard()
+    if not view:
+        print(text, file=file)
+        return
+    text = sanitize_error_text(text)
+    if "二维码已过期" in text:
+        text = "⚠ 二维码已过期，请重新扫码。"
+    elif file is sys.stderr or "超时" in text or "已关闭" in text:
+        text = "⚠ " + text
+    elif text.startswith("扫不了"):
+        return
+    view.add(text)
+
+
+def _qr_wait(seconds=0):
+    """Interrupt polling on Esc and check again before using a successful response."""
+    import time
+
+    view = active_dashboard()
+    if view and view.activity and view.activity.cancel_event is not None:
+        if view.activity.cancel_event.wait(seconds):
+            raise KeyboardInterrupt
+    elif seconds:
+        time.sleep(seconds)
+
+
+def _begin_login_save():
+    view = active_dashboard()
+    if view and view.activity:
+        cancel = view.activity.cancel_event
+        view.activity.cancel_event = None
+        if cancel and cancel.is_set():
+            raise KeyboardInterrupt
+        view.activity.qr = ()
+        view.activity.detail = "正在保存并验证登录态…"
+
+
+def _login_pause():
+    if not active_dashboard():
+        _press_any_key()
+
+
 def _print_ascii_qr(data: str) -> None:
     import qrcode
 
-    qr = qrcode.QRCode(border=1)
+    view = active_dashboard()
+    qr = (qrcode.QRCode(border=2, error_correction=qrcode.constants.ERROR_CORRECT_L)
+          if view else qrcode.QRCode(border=1))
     qr.add_data(data)
     qr.make(fit=True)
+    if view and view.activity:
+        view.activity.show_qr(qr.get_matrix())
+        return
     try:
         qr.print_ascii(out=sys.stdout, invert=True)
     except TypeError:
@@ -2254,48 +2481,69 @@ def _persist_xiaoyuzhou_tokens(access: str, refresh: str = "") -> str:
 
 def _login_xiaoyuzhou_token(exit_on_fail: bool = True) -> None:
     """粘贴 x-jike token（扫码不可用时的后备；不把 token 写进 argv）。"""
-    _show_header("小宇宙登录（粘贴 token）")
-    print("官方文稿接口需要登录态。请在电脑浏览器登录 https://www.xiaoyuzhoufm.com 后：", file=sys.stdout)
-    print("1. 按 F12 → Network → 刷新 → 点任意 api.xiaoyuzhoufm.com 请求", file=sys.stdout)
-    print("2. Request Headers 复制 x-jike-access-token（约 2 小时过期）", file=sys.stdout)
-    print("3. 强烈建议同时复制 x-jike-refresh-token（长效，过期后自动续期）", file=sys.stdout)
+    _show_header("平台登录 · 小宇宙")
+    ui_print("官方文稿接口需要登录态。请在电脑浏览器登录 https://www.xiaoyuzhoufm.com 后：", file=sys.stdout)
+    ui_print("1. 按 F12 → Network → 刷新 → 点任意 api.xiaoyuzhoufm.com 请求", file=sys.stdout)
+    ui_print("2. Request Headers 复制 x-jike-access-token（约 2 小时过期）", file=sys.stdout)
+    ui_print("3. 强烈建议同时复制 x-jike-refresh-token（长效，过期后自动续期）", file=sys.stdout)
     try:
         from InquirerPy import inquirer as inq
     except ImportError:
-        print("需要 InquirerPy：`uv sync` 后重试", file=sys.stderr)
+        ui_print("需要 InquirerPy：`uv sync` 后重试", file=sys.stderr)
         if exit_on_fail:
             sys.exit(1)
         return
-    access = inq.secret(message="x-jike-access-token（留空取消）", keybindings=_KB).execute()
+    view = active_dashboard()
+    if view:
+        access, refresh = view.form("登录凭证", [
+            ("Access Token", "", True), ("Refresh Token", "", True),
+        ])
+    else:
+        access = inq.secret(message="x-jike-access-token（留空取消）", keybindings=_KB).execute()
     if not access:
-        print("已取消", file=sys.stdout)
+        ui_print("已取消", file=sys.stdout)
         return
-    refresh = inq.secret(message="x-jike-refresh-token（可选，推荐）", keybindings=_KB).execute() or ""
+    if not view:
+        refresh = inq.secret(message="x-jike-refresh-token（可选，推荐）", keybindings=_KB).execute() or ""
     if not refresh.strip():
-        print(f"{_YELLOW}⚠ 未提供 refresh token：access token 约 2 小时后失效，需重新登录{_RESET}", file=sys.stdout)
-    print("已保存，正在实测验证（需要网络）…", file=sys.stdout)
-    err = _persist_xiaoyuzhou_tokens(access.strip(), refresh.strip())
+        ui_print(f"{_YELLOW}⚠ 未提供 refresh token：access token 约 2 小时后失效，需重新登录{_RESET}", file=sys.stdout)
+    err = run_with_status("正在保存并验证小宇宙登录态…",
+                          lambda: _persist_xiaoyuzhou_tokens(access.strip(), refresh.strip()))
     if not err:
-        print(f"{_GREEN}✓ 小宇宙登录态有效{_RESET}", file=sys.stdout)
+        ui_print(f"{_GREEN}✓ 小宇宙登录态有效{_RESET}", file=sys.stdout)
         return
-    print(f"{_YELLOW}⚠ 验证失败: {err}（配置已保存，生成笔记时若仍失败可重试）{_RESET}", file=sys.stdout)
+    ui_print(f"{_YELLOW}⚠ 验证失败: {err}（配置已保存，生成笔记时若仍失败可重试）{_RESET}", file=sys.stdout)
+
+
+def _close_login_session(session):
+    close = getattr(session, "close", None)
+    if callable(close):
+        close()
 
 
 def _login_xiaoyuzhou_qr(exit_on_fail: bool = True) -> None:
     """官网统一登录扫码：create → 终端 ASCII 二维码 → 轮询 login。"""
-    import time
 
     try:
         import qrcode  # noqa: F401
     except ImportError:
-        print("需要 qrcode 库：`uv sync` 后重试", file=sys.stderr)
+        _login_message("需要 qrcode 库：`uv sync` 后重试", file=sys.stderr)
         if exit_on_fail:
             sys.exit(1)
         return
 
-    from app.utils.url_safety import PublicOnlySession, host_matches
+    from app.utils.url_safety import PublicOnlySession
 
     session = PublicOnlySession()
+    try:
+        _scan_xiaoyuzhou(session, exit_on_fail)
+    finally:
+        _close_login_session(session)
+
+
+def _scan_xiaoyuzhou(session, exit_on_fail):
+    from app.utils.url_safety import host_matches
+
     session.headers.update(_xiaoyuzhou_web_headers())
     try:
         created = session.post(
@@ -2307,30 +2555,30 @@ def _login_xiaoyuzhou_qr(exit_on_fail: bool = True) -> None:
         qr_id = payload.get("id")
         qr_url = payload.get("url")
         if created.status_code != 200 or not qr_id or not qr_url:
-            print(f"生成二维码失败: {payload.get('toast') or payload.get('message') or created.status_code}", file=sys.stderr)
+            _login_message(f"生成二维码失败: {payload.get('toast') or payload.get('message') or created.status_code}", file=sys.stderr)
             if exit_on_fail:
                 sys.exit(1)
             return
         if not host_matches(qr_url, "xiaoyuzhoufm.com", "xiaoyuzhou.fm"):
-            print("生成二维码失败：返回的二维码地址不是官方域名", file=sys.stderr)
+            _login_message("生成二维码失败：返回的二维码地址不是官方域名", file=sys.stderr)
             if exit_on_fail:
                 sys.exit(1)
             return
     except Exception as e:
-        print(f"生成二维码失败（网络？）: {e}", file=sys.stderr)
+        _login_message(f"生成二维码失败（网络？）: {e}", file=sys.stderr)
         if exit_on_fail:
             sys.exit(1)
         return
 
     _show_header("小宇宙扫码登录")
-    print(f"{_YELLOW}请用小宇宙 App「扫一扫」扫描下方二维码（约 3 分钟内有效）{_RESET}", file=sys.stdout)
-    print("扫不了可改用 `videonote login xiaoyuzhou --token` 粘贴 token", file=sys.stdout)
+    _login_message(f"{_YELLOW}请用小宇宙 App「扫一扫」扫描下方二维码（约 3 分钟内有效）{_RESET}", file=sys.stdout)
+    _login_message("扫不了可改用 `videonote login xiaoyuzhou --token` 粘贴 token", file=sys.stdout)
     _print_ascii_qr(qr_url)
 
     last_status = None
     try:
         for _ in range(_XIAOYUZHOU_QR_MAX_POLLS):
-            time.sleep(_XIAOYUZHOU_QR_POLL_SEC)
+            _qr_wait(_XIAOYUZHOU_QR_POLL_SEC)
             try:
                 poll = session.post(
                     f"{_XIAOYUZHOU_WEB_API}/v1/auth/qrcode/login",
@@ -2338,38 +2586,36 @@ def _login_xiaoyuzhou_qr(exit_on_fail: bool = True) -> None:
                     timeout=10,
                 )
             except Exception as e:
-                print(f"轮询失败（网络？）: {e}", file=sys.stderr)
+                _login_message(f"轮询失败（网络？）: {e}", file=sys.stderr)
                 continue
             try:
                 data = poll.json() if poll.content else {}
             except Exception:
                 data = {}
             if poll.status_code == 401 and data.get("code") == 21:
-                print(f"{_YELLOW}二维码已过期，请重新运行 `videonote login xiaoyuzhou`{_RESET}", file=sys.stdout)
+                _login_message(f"{_YELLOW}二维码已过期，请重新运行 `videonote login xiaoyuzhou`{_RESET}", file=sys.stdout)
                 return
             status = data.get("status")
             if status in ("CONFIRMED", "USED"):
                 access, refresh = _tokens_from_xiaoyuzhou_response(poll, session)
                 if not access:
-                    print("登录成功但未取到 token，请改用 `videonote login xiaoyuzhou --token`", file=sys.stderr)
+                    _login_message("登录成功但未取到 token，请改用 `videonote login xiaoyuzhou --token`", file=sys.stderr)
                     if exit_on_fail:
                         sys.exit(1)
                     return
+                _begin_login_save()
                 err = _persist_xiaoyuzhou_tokens(access, refresh)
-                print(f"{_GREEN}✓ 已保存小宇宙登录态 —— 官方文稿可直接用了{_RESET}", file=sys.stdout)
+                _login_message(f"{_GREEN}✓ 已保存小宇宙登录态 —— 官方文稿可直接用了{_RESET}", file=sys.stdout)
                 if err:
-                    print(f"{_YELLOW}⚠ 验证失败: {err}（配置已保存，生成笔记时若仍失败可重试）{_RESET}", file=sys.stdout)
-                try:
-                    input("（按回车返回）")
-                except (EOFError, KeyboardInterrupt):
-                    pass
+                    _login_message(f"{_YELLOW}⚠ 验证失败: {err}（配置已保存，生成笔记时若仍失败可重试）{_RESET}", file=sys.stdout)
+                _login_pause()
                 return
             if status == "SCANNED" and last_status != "SCANNED":
-                print("已扫码，请在手机上确认登录…", file=sys.stdout)
+                _login_message("已扫码，请在手机上确认登录…", file=sys.stdout)
                 last_status = "SCANNED"
-        print(f"{_YELLOW}二维码已过期，请重新运行 `videonote login xiaoyuzhou`{_RESET}", file=sys.stdout)
+        _login_message(f"{_YELLOW}二维码已过期，请重新运行 `videonote login xiaoyuzhou`{_RESET}", file=sys.stdout)
     except KeyboardInterrupt:
-        print("（已取消）", file=sys.stdout)
+        _login_message("已取消扫码登录。", file=sys.stdout)
 
 
 def _login_xiaoyuzhou(args, exit_on_fail: bool = True) -> None:
@@ -2395,19 +2641,20 @@ def _login_xiaoyuzhou(args, exit_on_fail: bool = True) -> None:
 
 
 def _login_xiaohongshu_cookie(exit_on_fail: bool = True) -> None:
-    print("请在电脑浏览器登录 https://www.xiaohongshu.com 后：", file=sys.stdout)
-    print("1. 按 F12 → Network → 刷新 → 点任意 www.xiaohongshu.com 请求", file=sys.stdout)
-    print("2. Request Headers 里复制完整 Cookie 行（需含 web_session）", file=sys.stdout)
+    ui_print("请在电脑浏览器登录 https://www.xiaohongshu.com 后：", file=sys.stdout)
+    ui_print("1. 按 F12 → Network → 刷新 → 点任意 www.xiaohongshu.com 请求", file=sys.stdout)
+    ui_print("2. Request Headers 里复制完整 Cookie 行（需含 web_session）", file=sys.stdout)
     try:
         from InquirerPy import inquirer as inq
     except ImportError:
-        print("需要 InquirerPy：`uv sync` 后重试", file=sys.stderr)
+        ui_print("需要 InquirerPy：`uv sync` 后重试", file=sys.stderr)
         if exit_on_fail:
             sys.exit(1)
         return
-    cookie = inq.secret(message="小红书 Cookie 字符串（留空取消）", keybindings=_KB).execute()
+    inq = active_dashboard() or inq
+    cookie = inq.secret(message="小红书 Cookie", keybindings=_KB).execute()
     if not cookie or not cookie.strip():
-        print("已取消", file=sys.stdout)
+        ui_print("已取消", file=sys.stdout)
         return
     from app.downloaders.xiaohongshu_auth import (
         parse_cookie_string,
@@ -2416,16 +2663,16 @@ def _login_xiaohongshu_cookie(exit_on_fail: bool = True) -> None:
     from app.services.cookie_manager import CookieConfigManager
 
     if not parse_cookie_string(cookie).get("web_session"):
-        print("未发现 web_session，请复制完整 Cookie 行后重试", file=sys.stderr)
+        ui_print("⚠ 未发现 web_session，请复制完整 Cookie 行后重试", file=sys.stderr)
         if exit_on_fail:
             sys.exit(1)
         return
     CookieConfigManager().set("xiaohongshu", cookie.strip())
-    err = verify_xiaohongshu_login()
+    err = run_with_status("正在验证小红书登录态…", verify_xiaohongshu_login)
     if not err:
-        print(f"{_GREEN}✓ 小红书登录态有效{_RESET}", file=sys.stdout)
+        ui_print(f"{_GREEN}✓ 小红书登录态有效{_RESET}", file=sys.stdout)
         return
-    print(f"{_YELLOW}⚠ {err}（配置已保存，下载时若仍失败可重试扫码）{_RESET}", file=sys.stdout)
+    ui_print(f"{_YELLOW}⚠ {err}（配置已保存，下载时若仍失败可重试扫码）{_RESET}", file=sys.stdout)
 
 
 def _open_xiaohongshu_qr_session():
@@ -2436,12 +2683,11 @@ def _open_xiaohongshu_qr_session():
 
 
 def _login_xiaohongshu_qr(exit_on_fail: bool = True) -> None:
-    import time
 
     try:
         import qrcode  # noqa: F401
     except ImportError:
-        print("需要 qrcode 库：`uv sync` 后重试", file=sys.stderr)
+        _login_message("需要 qrcode 库：`uv sync` 后重试", file=sys.stderr)
         if exit_on_fail:
             sys.exit(1)
         return
@@ -2457,91 +2703,84 @@ def _login_xiaohongshu_qr(exit_on_fail: bool = True) -> None:
 
     session = _open_xiaohongshu_qr_session()
     try:
-        created = session.create_qr()
-    except BrowserQrUnavailable as e:
-        print(f"浏览器扫码不可用: {e}", file=sys.stderr)
-        print("改走直连接口（多半已被小红书拒绝）…", file=sys.stderr)
-        session = XiaohongshuAuth()
         try:
             created = session.create_qr()
+        except BrowserQrUnavailable as e:
+            _login_message(f"浏览器扫码不可用: {e}", file=sys.stderr)
+            _login_message("改走直连接口（多半已被小红书拒绝）…", file=sys.stderr)
+            _close_login_session(session)
+            session = XiaohongshuAuth()
+            try:
+                created = session.create_qr()
+            except Exception as e:
+                _login_message(f"生成二维码失败: {e}", file=sys.stderr)
+                _login_message("请安装 Google Chrome 后重试，或 `videonote login xiaohongshu --cookie`", file=sys.stderr)
+                if exit_on_fail:
+                    sys.exit(1)
+                return
         except Exception as e:
-            print(f"生成二维码失败: {e}", file=sys.stderr)
-            print("请安装 Google Chrome 后重试，或 `videonote login xiaohongshu --cookie`", file=sys.stderr)
+            _login_message(f"生成二维码失败: {e}", file=sys.stderr)
+            _login_message("请安装 Google Chrome 后重试，或 `videonote login xiaohongshu --cookie`", file=sys.stderr)
             if exit_on_fail:
                 sys.exit(1)
             return
-    except Exception as e:
-        print(f"生成二维码失败: {e}", file=sys.stderr)
-        print("请安装 Google Chrome 后重试，或 `videonote login xiaohongshu --cookie`", file=sys.stderr)
-        if exit_on_fail:
-            sys.exit(1)
-        return
-    qr_url = created.get("url") or ""
-    qr_id = created.get("qr_id") or ""
-    code = created.get("code") or ""
-    if not qr_url:
-        print("生成二维码失败：接口未返回 url", file=sys.stderr)
-        if exit_on_fail:
-            sys.exit(1)
-        return
-    if not is_xiaohongshu_qr_url(qr_url):
-        print("生成二维码失败：返回的二维码地址不是官方域名", file=sys.stderr)
-        if exit_on_fail:
-            sys.exit(1)
-        return
+        qr_url = created.get("url") or ""
+        qr_id = created.get("qr_id") or ""
+        code = created.get("code") or ""
+        if not qr_url:
+            _login_message("生成二维码失败：接口未返回 url", file=sys.stderr)
+            if exit_on_fail:
+                sys.exit(1)
+            return
+        if not is_xiaohongshu_qr_url(qr_url):
+            _login_message("生成二维码失败：返回的二维码地址不是官方域名", file=sys.stderr)
+            if exit_on_fail:
+                sys.exit(1)
+            return
 
-    _show_header("小红书扫码登录")
-    print(f"{_YELLOW}请用小红书 App「扫一扫」扫描下方二维码（约 3 分钟内有效）{_RESET}", file=sys.stdout)
-    print("扫不了可改用 `videonote login xiaohongshu --cookie` 粘贴 Cookie", file=sys.stdout)
-    _print_ascii_qr(qr_url)
+        _show_header("小红书扫码登录")
+        _login_message(f"{_YELLOW}请用小红书 App「扫一扫」扫描下方二维码（约 3 分钟内有效）{_RESET}", file=sys.stdout)
+        _login_message("扫不了可改用 `videonote login xiaohongshu --cookie` 粘贴 Cookie", file=sys.stdout)
+        _print_ascii_qr(qr_url)
 
-    pumps = bool(getattr(session, "pumps_events", False))
-    last_status = None
-    try:
+        pumps = bool(getattr(session, "pumps_events", False))
+        last_status = None
         for _ in range(90):
-            if not pumps:
-                time.sleep(2)
+            _qr_wait(0 if pumps else 2)
             try:
                 poll = session.poll_qr(qr_id, code)
             except Exception as e:
-                print(f"轮询失败（网络？）: {e}", file=sys.stderr)
+                _login_message(f"轮询失败（网络？）: {e}", file=sys.stderr)
                 continue
             st = poll.get("code_status")
             if st == QR_SUCCESS:
+                _begin_login_save()
                 err = session.persist()
-                if err and err.startswith("未配置"):
-                    print("登录成功但未取到 web_session，请改用 `videonote login xiaohongshu --cookie`", file=sys.stderr)
+                if err and err.startswith(("未配置", "登录成功但未取到")):
+                    _login_message("登录成功但未取到 web_session，请改用 `videonote login xiaohongshu --cookie`", file=sys.stderr)
                     if exit_on_fail:
                         sys.exit(1)
                     return
                 if err and err.startswith("请求失败"):
-                    print(f"{_YELLOW}⚠ {err}（cookie 已保存）{_RESET}", file=sys.stdout)
+                    _login_message(f"{_YELLOW}⚠ {err}（cookie 已保存）{_RESET}", file=sys.stdout)
                 elif err and "无效" in err:
-                    print(f"{_YELLOW}⚠ {err}{_RESET}", file=sys.stdout)
+                    _login_message(f"{_YELLOW}⚠ {err}{_RESET}", file=sys.stdout)
                 else:
-                    print(f"{_GREEN}✓ 已保存小红书登录态 —— 下载视频笔记可用了{_RESET}", file=sys.stdout)
-                try:
-                    input("（按回车返回）")
-                except (EOFError, KeyboardInterrupt):
-                    pass
+                    _login_message(f"{_GREEN}✓ 已保存小红书登录态 —— 下载视频笔记可用了{_RESET}", file=sys.stdout)
+                _login_pause()
                 return
             if st == QR_SCANNED and last_status != QR_SCANNED:
-                print("已扫码，请在手机上确认登录…", file=sys.stdout)
+                _login_message("已扫码，请在手机上确认登录…", file=sys.stdout)
                 last_status = QR_SCANNED
             elif st == QR_EXPIRED:
-                print(f"{_YELLOW}二维码已过期，请重新运行 `videonote login xiaohongshu`{_RESET}", file=sys.stdout)
-                try:
-                    input("（按回车返回）")
-                except (EOFError, KeyboardInterrupt):
-                    pass
+                _login_message(f"{_YELLOW}二维码已过期，请重新运行 `videonote login xiaohongshu`{_RESET}", file=sys.stdout)
+                _login_pause()
                 return
-        print(f"{_YELLOW}二维码已过期，请重新运行 `videonote login xiaohongshu`{_RESET}", file=sys.stdout)
+        _login_message(f"{_YELLOW}二维码已过期，请重新运行 `videonote login xiaohongshu`{_RESET}", file=sys.stdout)
     except KeyboardInterrupt:
-        print("（已取消）", file=sys.stdout)
+        _login_message("已取消扫码登录。", file=sys.stdout)
     finally:
-        close = getattr(session, "close", None)
-        if callable(close):
-            close()
+        _close_login_session(session)
 
 
 def _login_xiaohongshu(args, exit_on_fail: bool = True) -> None:
@@ -2559,19 +2798,20 @@ def _login_xiaohongshu(args, exit_on_fail: bool = True) -> None:
 
 
 def _login_douyin_cookie(exit_on_fail: bool = True) -> None:
-    print("请在电脑浏览器登录 https://www.douyin.com 后：", file=sys.stdout)
-    print("1. 按 F12 → Network → 刷新 → 点任意 www.douyin.com 请求", file=sys.stdout)
-    print("2. Request Headers 里复制完整 Cookie 行（需含 sessionid）", file=sys.stdout)
+    ui_print("请在电脑浏览器登录 https://www.douyin.com 后：", file=sys.stdout)
+    ui_print("1. 按 F12 → Network → 刷新 → 点任意 www.douyin.com 请求", file=sys.stdout)
+    ui_print("2. Request Headers 里复制完整 Cookie 行（需含 sessionid）", file=sys.stdout)
     try:
         from InquirerPy import inquirer as inq
     except ImportError:
-        print("需要 InquirerPy：`uv sync` 后重试", file=sys.stderr)
+        ui_print("需要 InquirerPy：`uv sync` 后重试", file=sys.stderr)
         if exit_on_fail:
             sys.exit(1)
         return
-    cookie = inq.secret(message="抖音 Cookie 字符串（留空取消）", keybindings=_KB).execute()
+    inq = active_dashboard() or inq
+    cookie = inq.secret(message="抖音 Cookie", keybindings=_KB).execute()
     if not cookie or not cookie.strip():
-        print("已取消", file=sys.stdout)
+        ui_print("已取消", file=sys.stdout)
         return
     from app.downloaders.douyin_auth import (
         has_sessionid,
@@ -2581,16 +2821,16 @@ def _login_douyin_cookie(exit_on_fail: bool = True) -> None:
     from app.services.cookie_manager import CookieConfigManager
 
     if not has_sessionid(parse_cookie_string(cookie)):
-        print("未发现 sessionid，请复制完整 Cookie 行后重试", file=sys.stderr)
+        ui_print("⚠ 未发现 sessionid，请复制完整 Cookie 行后重试", file=sys.stderr)
         if exit_on_fail:
             sys.exit(1)
         return
     CookieConfigManager().set("douyin", cookie.strip())
-    err = verify_douyin_login()
+    err = run_with_status("正在验证抖音登录态…", verify_douyin_login)
     if not err:
-        print(f"{_GREEN}✓ 抖音登录态有效{_RESET}", file=sys.stdout)
+        ui_print(f"{_GREEN}✓ 抖音登录态有效{_RESET}", file=sys.stdout)
         return
-    print(f"{_YELLOW}⚠ {err}（配置已保存，下载时若仍失败可重试扫码）{_RESET}", file=sys.stdout)
+    ui_print(f"{_YELLOW}⚠ {err}（配置已保存，下载时若仍失败可重试扫码）{_RESET}", file=sys.stdout)
 
 
 def _open_douyin_qr_session():
@@ -2608,7 +2848,7 @@ def _login_douyin_qr(exit_on_fail: bool = True) -> None:
     try:
         import qrcode  # noqa: F401
     except ImportError:
-        print("需要 qrcode 库：`uv sync` 后重试", file=sys.stderr)
+        _login_message("需要 qrcode 库：`uv sync` 后重试", file=sys.stderr)
         if exit_on_fail:
             sys.exit(1)
         return
@@ -2624,40 +2864,35 @@ def _login_douyin_qr(exit_on_fail: bool = True) -> None:
     from app.downloaders.douyin_browser import BrowserQrClosed, BrowserQrUnavailable
     from app.utils.url_safety import sanitize_error_text
 
-    def close_session(session):
-        close = getattr(session, "close", None)
-        if callable(close):
-            close()
-
     session = None
     try:
-        print("正在打开抖音登录窗口；若要求身份验证，请在浏览器内完成。", file=sys.stdout)
+        _login_message("正在打开抖音登录窗口；若要求身份验证，请在浏览器内完成。", file=sys.stdout)
         session = _open_douyin_qr_session()
         try:
             try:
                 created = session.create_qr()
             except BrowserQrUnavailable as e:
-                print(f"浏览器扫码不可用: {sanitize_error_text(e)}", file=sys.stderr)
-                print("改走直连接口（多半已被抖音风控）…", file=sys.stderr)
-                close_session(session)
+                _login_message(f"浏览器扫码不可用: {sanitize_error_text(e)}", file=sys.stderr)
+                _login_message("改走直连接口（多半已被抖音风控）…", file=sys.stderr)
+                _close_login_session(session)
                 session = None
                 session = DouyinAuth()
                 created = session.create_qr()
         except Exception as e:
-            print(f"生成二维码失败: {sanitize_error_text(e)}", file=sys.stderr)
-            print("请安装 Google Chrome 后重试，或 `videonote login douyin --cookie`", file=sys.stderr)
+            _login_message(f"生成二维码失败: {sanitize_error_text(e)}", file=sys.stderr)
+            _login_message("请安装 Google Chrome 后重试，或 `videonote login douyin --cookie`", file=sys.stderr)
             if exit_on_fail:
                 sys.exit(1)
             return
         qr_url = created.get("url") or ""
         token = created.get("token") or ""
         if not qr_url or not token:
-            print("生成二维码失败：接口未返回 url/token", file=sys.stderr)
+            _login_message("生成二维码失败：接口未返回 url/token", file=sys.stderr)
             if exit_on_fail:
                 sys.exit(1)
             return
         if not is_douyin_qr_url(qr_url):
-            print("生成二维码失败：返回的二维码地址不是官方域名", file=sys.stderr)
+            _login_message("生成二维码失败：返回的二维码地址不是官方域名", file=sys.stderr)
             if exit_on_fail:
                 sys.exit(1)
             return
@@ -2669,34 +2904,36 @@ def _login_douyin_qr(exit_on_fail: bool = True) -> None:
         deadline = time.monotonic() + expires_in
         verification_started = False
         _show_header("抖音扫码登录")
-        print(f"{_YELLOW}请用抖音 App「扫一扫」扫描下方二维码（约 {math.ceil(expires_in)} 秒内有效）{_RESET}", file=sys.stdout)
-        print("扫不了可改用 `videonote login douyin --cookie` 粘贴 Cookie", file=sys.stdout)
+        _login_message(f"{_YELLOW}请用抖音 App「扫一扫」扫描下方二维码（约 {math.ceil(expires_in)} 秒内有效）{_RESET}", file=sys.stdout)
+        _login_message("扫不了可改用 `videonote login douyin --cookie` 粘贴 Cookie", file=sys.stdout)
         _print_ascii_qr(qr_url)
 
         pumps = bool(getattr(session, "pumps_events", False))
         last_status = None
         while time.monotonic() < deadline:
+            _qr_wait()
             if not pumps:
-                time.sleep(min(2, max(0, deadline - time.monotonic())))
+                _qr_wait(min(2, max(0, deadline - time.monotonic())))
                 if time.monotonic() >= deadline:
                     break
             try:
                 poll = session.poll_qr(token)
             except BrowserQrClosed:
-                print("登录窗口已关闭，本次扫码已取消。", file=sys.stdout)
+                _login_message("登录窗口已关闭，本次扫码已取消。", file=sys.stdout)
                 return
             except Exception as e:
-                print(f"轮询失败（网络？）: {sanitize_error_text(e)}", file=sys.stderr)
+                _login_message(f"轮询失败（网络？）: {sanitize_error_text(e)}", file=sys.stderr)
                 # 浏览器已关闭等立即失败不能空转到超时。
-                time.sleep(min(2, max(0, deadline - time.monotonic())))
+                _qr_wait(min(2, max(0, deadline - time.monotonic())))
                 continue
+            _qr_wait()
             st = poll.get("status")
             if st == QR_SUCCESS:
-                print("手机已确认，正在等待浏览器完成登录…", file=sys.stdout)
+                _login_message("手机已确认，正在等待浏览器完成登录…", file=sys.stdout)
                 try:
                     session.finalize(poll.get("redirect_url") or "")
                 except Exception as e:
-                    print(f"完成登录回调失败: {sanitize_error_text(e)}", file=sys.stderr)
+                    _login_message(f"完成登录回调失败: {sanitize_error_text(e)}", file=sys.stderr)
                     if exit_on_fail:
                         sys.exit(1)
                     return
@@ -2705,65 +2942,62 @@ def _login_douyin_qr(exit_on_fail: bool = True) -> None:
                     st = QR_VERIFY
                 else:
                     try:
+                        _begin_login_save()
                         err = session.persist()
                     except Exception as e:
-                        print(f"保存登录态失败: {sanitize_error_text(e)}", file=sys.stderr)
+                        _login_message(f"保存登录态失败: {sanitize_error_text(e)}", file=sys.stderr)
                         if exit_on_fail:
                             sys.exit(1)
                         return
                     if err and err.startswith("登录成功但未取到"):
-                        print("登录成功但未取到 sessionid，请改用 `videonote login douyin --cookie`", file=sys.stderr)
+                        _login_message("登录成功但未取到 sessionid，请改用 `videonote login douyin --cookie`", file=sys.stderr)
                         if exit_on_fail:
                             sys.exit(1)
                         return
                     if err:
                         # HTTP 500 等非预设错误也不能落入「登录成功」分支。
-                        print(f"{_GREEN}✓ 已保存抖音登录 Cookie{_RESET}", file=sys.stdout)
-                        print(f"{_YELLOW}⚠ {sanitize_error_text(err)}{_RESET}", file=sys.stdout)
+                        _login_message(f"{_GREEN}✓ 已保存抖音登录 Cookie{_RESET}", file=sys.stdout)
+                        _login_message(f"{_YELLOW}⚠ {sanitize_error_text(err)}{_RESET}", file=sys.stdout)
                         if err.startswith("未能确认登录态"):
-                            print("这不等于浏览器登录失败。可先尝试下载，无需仅因这条提示重新扫码。", file=sys.stdout)
+                            _login_message("这不等于浏览器登录失败。可先尝试下载，无需仅因这条提示重新扫码。", file=sys.stdout)
                     else:
-                        print(f"{_GREEN}✓ 已保存抖音登录态 —— 下载视频笔记可用了{_RESET}", file=sys.stdout)
-                    try:
-                        input("（按回车返回）")
-                    except (EOFError, KeyboardInterrupt):
-                        pass
+                        _login_message(f"{_GREEN}✓ 已保存抖音登录态 —— 下载视频笔记可用了{_RESET}", file=sys.stdout)
+                    _login_pause()
                     return
             if st == QR_VERIFY:
                 if getattr(session, "interactive_verification", False) is not True:
-                    print("抖音要求二次验证，直连接口无法完成。请安装本机 Chrome 后重试，或用 --cookie。", file=sys.stderr)
+                    _login_message("抖音要求二次验证，直连接口无法完成。请安装本机 Chrome 后重试，或用 --cookie。", file=sys.stderr)
                     if exit_on_fail:
                         sys.exit(1)
                     return
                 if not verification_started:
                     # 只延长一次；不能每次轮询都把截止时间向后推成无限等待。
                     verification_started = True
+                    if active_dashboard() and active_dashboard().activity:
+                        active_dashboard().activity.qr = ()
                     deadline = time.monotonic() + 300
-                    print(f"{_YELLOW}手机已确认，但抖音要求二次验证。{_RESET}", file=sys.stdout)
-                    print("请在已打开的浏览器中完成身份验证（短信或刷脸），不要关闭窗口。", file=sys.stdout)
-                    print("验证码只在抖音官方页面输入；完成后会自动保存登录态，最多等待 5 分钟。", file=sys.stdout)
+                    _login_message(f"{_YELLOW}手机已确认，但抖音要求二次验证。{_RESET}", file=sys.stdout)
+                    _login_message("请在已打开的浏览器中完成身份验证（短信或刷脸），不要关闭窗口。", file=sys.stdout)
+                    _login_message("验证码只在抖音官方页面输入；完成后会自动保存登录态，最多等待 5 分钟。", file=sys.stdout)
                 last_status = QR_VERIFY
                 continue
             if st == QR_SCANNED and last_status != QR_SCANNED:
-                print("已扫码，请在手机上确认登录；若已确认，请查看电脑登录窗口是否要求身份验证。", file=sys.stdout)
+                _login_message("已扫码，请在手机上确认登录；若已确认，请查看电脑登录窗口是否要求身份验证。", file=sys.stdout)
                 last_status = QR_SCANNED
             elif st == QR_EXPIRED:
-                print(f"{_YELLOW}二维码已过期，请重新运行 `videonote login douyin`{_RESET}", file=sys.stdout)
-                try:
-                    input("（按回车返回）")
-                except (EOFError, KeyboardInterrupt):
-                    pass
+                _login_message(f"{_YELLOW}二维码已过期，请重新运行 `videonote login douyin`{_RESET}", file=sys.stdout)
+                _login_pause()
                 return
         if verification_started:
-            print(f"{_YELLOW}等待二次验证超时，未保存登录态。请重新运行 `videonote login douyin`。{_RESET}", file=sys.stdout)
+            _login_message(f"{_YELLOW}等待二次验证超时，未保存登录态。请重新运行 `videonote login douyin`。{_RESET}", file=sys.stdout)
             if exit_on_fail:
                 sys.exit(1)
         else:
-            print(f"{_YELLOW}等待扫码超时，请重新运行 `videonote login douyin`{_RESET}", file=sys.stdout)
+            _login_message(f"{_YELLOW}等待扫码超时，请重新运行 `videonote login douyin`{_RESET}", file=sys.stdout)
     except KeyboardInterrupt:
-        print("（已取消）", file=sys.stdout)
+        _login_message("已取消扫码登录。", file=sys.stdout)
     finally:
-        close_session(session)
+        _close_login_session(session)
 
 
 def _login_douyin(args, exit_on_fail: bool = True) -> None:
@@ -2830,16 +3064,15 @@ def _login_cli(argv, exit_on_fail: bool = True) -> None:
         _login_douyin(argv[1:], exit_on_fail)
         return
     if argv and argv[0] != "bilibili":
-        print(f"未知平台: {argv[0]}（支持 bilibili / youtube / xiaoyuzhou / xiaohongshu / douyin）", file=sys.stderr)
+        _login_message(f"未知平台: {argv[0]}（支持 bilibili / youtube / xiaoyuzhou / xiaohongshu / douyin）", file=sys.stderr)
         sys.exit(2)
-    import time
 
     from app.utils.url_safety import PublicOnlySession, sanitize_error_text
 
     try:
-        import qrcode
+        import qrcode  # noqa: F401
     except ImportError:
-        print("需要 qrcode 库：`uv sync` 后重试", file=sys.stderr)
+        _login_message("需要 qrcode 库：`uv sync` 后重试", file=sys.stderr)
         if exit_on_fail:
             sys.exit(1)
         return
@@ -2859,33 +3092,26 @@ def _login_cli(argv, exit_on_fail: bool = True) -> None:
                 timeout=10,
             ).json()
         if resp.get("code") != 0:
-            print(f"生成二维码失败: {resp}", file=sys.stderr)
+            _login_message(f"生成二维码失败，状态码 {resp.get('code')}", file=sys.stderr)
             if exit_on_fail:
                 sys.exit(1)
             return
         qr_url = resp["data"]["url"]
         qrcode_key = resp["data"]["qrcode_key"]
     except Exception as e:
-        print(f"生成二维码失败（网络？）: {sanitize_error_text(e)}", file=sys.stderr)
+        _login_message(f"生成二维码失败（网络？）: {sanitize_error_text(e)}", file=sys.stderr)
         if exit_on_fail:
             sys.exit(1)
         return
 
     _show_header("B 站扫码登录")
-    print(f"{_YELLOW}请用 B 站 App「扫一扫」扫描下方二维码（约 1 分钟内有效）{_RESET}", file=sys.stdout)
-    qr = qrcode.QRCode(border=1)
-    qr.add_data(qr_url)
-    qr.make(fit=True)
-    try:
-        qr.print_ascii(out=sys.stdout, invert=True)
-    except TypeError:
-        qr.print_ascii(invert=True)
-    print("", file=sys.stdout)
+    _login_message(f"{_YELLOW}请用 B 站 App「扫一扫」扫描下方二维码（约 1 分钟内有效）{_RESET}", file=sys.stdout)
+    _print_ascii_qr(qr_url)
 
     last_status = None
     try:
         while True:
-            time.sleep(2)
+            _qr_wait(2)
             try:
                 with PublicOnlySession() as session:
                     session.headers.update(_UA)
@@ -2895,7 +3121,7 @@ def _login_cli(argv, exit_on_fail: bool = True) -> None:
                         timeout=10,
                     ).json()
             except Exception as e:
-                print(f"轮询失败（网络？）: {sanitize_error_text(e)}", file=sys.stderr)
+                _login_message(f"轮询失败（网络？）: {sanitize_error_text(e)}", file=sys.stderr)
                 continue
             data = poll.get("data") or {}
             st = data.get("code", 0)
@@ -2903,33 +3129,28 @@ def _login_cli(argv, exit_on_fail: bool = True) -> None:
                 try:
                     sess = _bilibili_sessdata_from_login_url(data["url"], _UA)
                 except Exception as e:
-                    print(sanitize_error_text(e), file=sys.stderr)
+                    _login_message(sanitize_error_text(e), file=sys.stderr)
                     if exit_on_fail:
                         sys.exit(1)
                     return
                 from app.services.cookie_manager import CookieConfigManager
 
+                _begin_login_save()
                 CookieConfigManager().set("bilibili", f"SESSDATA={sess}")
-                print(f"{_GREEN}✓ 已保存 B 站 SESSDATA —— AI 字幕可直接用了{_RESET}", file=sys.stdout)
-                print("（下次生成 B 站笔记会优先用 AI 字幕、跳过语音识别）", file=sys.stdout)
-                try:
-                    input("（按回车返回）", )
-                except (EOFError, KeyboardInterrupt):
-                    pass
+                _login_message(f"{_GREEN}✓ 已保存 B 站 SESSDATA —— AI 字幕可直接用了{_RESET}", file=sys.stdout)
+                _login_message("（下次生成 B 站笔记会优先用 AI 字幕、跳过语音识别）", file=sys.stdout)
+                _login_pause()
                 return
             # B 站状态码：86101=未扫码（安静等待）；86090=已扫码待确认；86038=过期
             if st == 86090 and last_status != 86090:
-                print("已扫码，请在手机上确认登录…", file=sys.stdout)
+                _login_message("已扫码，请在手机上确认登录…", file=sys.stdout)
                 last_status = 86090
             elif st == 86038:
-                print(f"{_YELLOW}二维码已过期，请重新运行 `videonote login bilibili`{_RESET}", file=sys.stdout)
-                try:
-                    input("（按回车返回）", )
-                except (EOFError, KeyboardInterrupt):
-                    pass
+                _login_message(f"{_YELLOW}二维码已过期，请重新运行 `videonote login bilibili`{_RESET}", file=sys.stdout)
+                _login_pause()
                 return
     except KeyboardInterrupt:
-        print("（已取消）", file=sys.stdout)
+        _login_message("已取消扫码登录。", file=sys.stdout)
 
 
 def _format_list_display(cfg) -> str:
@@ -3034,7 +3255,7 @@ def main() -> None:
         elif cmd == "providers":
             _providers_cli(sys.argv[2:])
         elif cmd == "setup":
-            _setup_cli()
+            _setup_cli(sys.argv[2:])
         elif cmd == "login":
             _login_cli(sys.argv[2:])
         elif cmd == "export":

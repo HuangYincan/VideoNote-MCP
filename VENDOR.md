@@ -132,3 +132,10 @@ git -C /path/to/BiliNote rev-parse HEAD
 - `app/exceptions/task.py` / `app/services/pipeline.py`：新增轻量 `TranscriberRetiredError`（放共享异常模块，分块流水线无需为此加载整个 Whisper 引擎）；`_transcribe_with_preprocess` 在通用「单块失败跳过」之前显式透传它，避免缺块结果被当成功缓存写入任务/跨任务缓存。上游同步需人工合并。
 - `app/gpt/universal_gpt.py`：`_env_int` 改复用 `app/utils/env_checker.env_int`（原为本仓库 #127 分叉，语义不变）。
 - `videonote_mcp/config.py`：`OPENBLAS_NUM_THREADS=1`（setdefault，先于任何 numpy 导入）；`videonote_mcp/preheat.py`（本仓库新增）承载 Windows `VIDEONOTE_PREHEAT_TRANSCRIBER` 主线程预热（默认开，可关）的平台/开关判定与导入逻辑，`server.py` 只调用；抽出独立模块是因为 server 顶层 import 有启动副作用、无法在测试内直接验证该分支。
+
+## Agent 视频交付与片段读取分叉（v0.3.0）
+
+- `app/services/note.py`、`media_plan.py` 和 `video_analysis.py` 分离素材决策、Agent 视频交付与辅助分析。保留文字优先、显式预览、静音视频和取消行为，避免把独立模型失败后的画面转发给另一服务。
+- `app/services/segment_intent.py` 与 `segment_locator.py` 处理时间、步骤和题号，证据不足时保留候选。下载层的 `partial.py`、`bilibili_segment.py` 与 `storyboard.py` 处理受限范围读取、分 P 和进度条预览，禁止无确认的整片回退。
+- 抖音和小红书适配器、`douyin_page.py`、`share_cache.py`、`inspect.py` 与 `app/utils/` 的链接规整和脱敏共同支持分享文案、原始短链和短期元数据复用。合并上游变更时保留登录状态隔离与网络访问边界。
+- `app/video_providers/` 为本仓库维护的服务适配层，包括 WeMM 权重和设备探测、视频协议、图文与文字网关。配套的 `tools/wemm/` 是源码构建辅助文件，未捆绑模型权重或原生程序。

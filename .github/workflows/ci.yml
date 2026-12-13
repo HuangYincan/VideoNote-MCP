@@ -21,6 +21,14 @@ jobs:
         run: |
           uv python install ${{ matrix.python-version }}
           uv sync --frozen --python ${{ matrix.python-version }}
+      - name: Ensure media tests run
+        run: |
+          if ! command -v ffmpeg || ! command -v ffprobe; then
+            sudo apt-get update
+            sudo apt-get install -y ffmpeg
+          fi
+          ffmpeg -version
+          ffprobe -version
       - name: Ruff F/I lint
         run: uv run ruff check --select F,I .
       - name: Server imports
@@ -30,6 +38,7 @@ jobs:
       - name: Build and verify standalone wheel
         run: |
           uv build --no-sources
+          uv run --frozen python tests/verify_distribution.py
           uv run python tests/mcp_stdio_smoke.py --wheel dist/videonote-*.whl
       - name: CLI smoke
         run: uv run videonote providers list
@@ -63,7 +72,7 @@ jobs:
       - name: Install locked dependencies
         run: uv sync --frozen --python 3.12
       - name: Installer contracts with isolated homes and mocked clients
-        run: uv run --frozen python -m pytest -q tests/test_installer.py tests/test_installer_profiles.py tests/test_terminal_theme.py tests/test_client_management.py tests/test_mcp_clients.py tests/test_uninstall.py
+        run: uv run --frozen python -m pytest -q tests/test_installer.py tests/test_installer_profiles.py tests/test_terminal_theme.py tests/test_dashboard.py tests/test_client_management.py tests/test_mcp_clients.py tests/test_uninstall.py tests/test_wemm_device.py
       - name: Lightweight installer entry point
         run: uv run --frozen videonote install --help
 

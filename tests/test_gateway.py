@@ -44,8 +44,8 @@ def test_custom_gateway_setup(monkeypatch, tmp_path):
 
     monkeypatch.setattr(httpx.Client, "get", get)
     inq = Mock()
-    inq.select.return_value.execute.side_effect = ["auto", "remote", "auto", "alias"]
-    inq.text.return_value.execute.side_effect = ["https://gateway.example/", "6"]
+    inq.select.return_value.execute.side_effect = ["remote", "auto", "alias"]
+    inq.text.return_value.execute.side_effect = ["https://gateway.example/"]
     inq.confirm.return_value.execute.side_effect = [True, True, False]
     inq.secret.return_value.execute.return_value = "dummy-test-key"
     cli._wizard_video(inq)
@@ -106,17 +106,25 @@ def test_no_billing_auth_retry(monkeypatch, code):
 
 
 def test_text_fallback(monkeypatch):
+    monkeypatch.setattr(video_analysis.secrets, "randbelow", lambda _: 2345)
     post = Mock(
         side_effect=[
             httpx.Response(400, text="Model does not support image input"),
             httpx.Response(
-                200, json={"choices": [{"message": {"content": "文字摘要"}}]}
+                200, json={"choices": [{"message": {"content": "3345"}}]}
             ),
         ]
     )
     monkeypatch.setattr(httpx.Client, "post", post)
     assert video_analysis.test_connection(profile()) == "text"
     assert isinstance(post.call_args.kwargs["json"]["messages"][0]["content"], str)
+
+
+@pytest.mark.parametrize("protocol", ["text", "responses_text"])
+def test_text_probe_rejects_unrelated_responses(monkeypatch, protocol):
+    monkeypatch.setattr(Gateway, "ask", Mock(return_value=("请求已收到", "text")))
+    with pytest.raises(RuntimeError, match="测试口令"):
+        video_analysis.test_connection(profile(protocol))
 
 
 def test_text_only_no_frames(monkeypatch):

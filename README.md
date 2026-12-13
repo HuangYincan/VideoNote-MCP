@@ -39,7 +39,13 @@ Windows / Linux / macOS：准备 [uv](https://docs.astral.sh/uv/getting-started/
 uvx videonote@latest install
 ```
 
-按提示选择客户端和转写方案，安装后重启客户端或重连 MCP，即可提供链接、本地音视频文件路径或已有字幕 / 文字稿，让对话助手整理笔记。默认流程无需 LLM API Key。
+按提示选择常用的 Agent 和转写方案，安装后重启 Agent 或重连 MCP，即可提供链接、本地音视频文件路径或已有字幕 / 文字稿，让对话助手整理笔记。默认流程无需 LLM API Key。
+
+运行 `videonote setup`，用方向键在卡片之间移动，按 Enter 进入或确认，Esc 返回，首页按 Esc 退出。也可以直接点击卡片。多选用空格勾选，表单用 ↑↓ 或 Tab 切换字段，←→ 移动光标。需要数字菜单时运行 `videonote setup --plain`。
+
+打开 **Agent 管理**，每张卡片对应一个 Agent，显示 VideoNote 的接入状态。选择 Codex、Cursor 等卡片即可接入、停用、恢复或查看配置。只发现配置文件的 Agent 会单独标记。找不到常用的 Agent 时，可在底部手动添加或重新检测。
+
+检查更新和测试辅助模型时，进度会在原页变为结果。读完后按 Enter、Esc 或点击「返回」。扫码登录和模型下载也在向导内显示进度。
 
 [完整安装指南](docs/04-使用手册.md#安装) · [配置与平台登录](docs/04-使用手册.md#配置装完必做)
 
@@ -52,9 +58,15 @@ uvx videonote@latest install
 
 ## 自适应视频理解
 
-默认 `auto` 先读字幕，再按任务目的、标题和字幕内容判断是否需要画面。只要文字时用 `media_mode="speed"`，需要完整音视频时用 `media_mode="quality"`。已有任务可用 `inspect_video_segment(task_id, start, end, question)` 回看最多 60 秒。
+**能直接看视频的助手使用原片，只能看图或文字的助手直接调用辅助视频模型。** 宿主助手在首次调用 `inspect_video_segment` 或 `prepare_note_material` 时声明自己的能力。能看视频时打开 MP4。只能看图、抽帧或读文字时传 `agent_can_view_video=False`，需要画面就交给 WeMM、Gemini 或支持 MP4 的服务。拼图和单帧仅用于预览和核对细节。若视频工具打不开文件，可带片段任务 ID 和该参数复用已保存的 MP4。宿主工具和远程模型可能上传素材或产生费用。
 
-运行 `videonote setup → ④ 其他 → 视频理解与素材策略`，选择本地抽帧（默认）、WeMM 本地 GGUF 权重、Google Gemini API、本机服务或远程 HTTPS 服务。使用 `videonote wemm list` 查看本地权重与 `wemm-native` 运行程序状态。[通用中转站](docs/04-使用手册.md#使用中转站或自定义-api)支持用 API 地址和密钥拉取模型列表，或手填任意模型 ID。按协议发送截图与字幕、仅字幕或含可用原声的 MP4。详见[配置与调用示例](docs/04-使用手册.md#视频理解与素材策略)。
+整片任务默认用 `auto` 先读字幕，再按任务目的、标题和字幕内容判断是否需要画面。只要文字时用 `media_mode="speed"`，需要完整音视频时用 `media_mode="quality"`。局部问题可直接用 `inspect_video_segment(video_url=url, at=97)` 查看 01:37 前后，或用 `step=2` 定位第二步。需要先核对起止时间时，用 `inspect_video_segment(video_url=url, question="第二题第一小问", locate_only=True)`。字幕不足时会尝试章节、B 站预览图和有限的本地 Whisper 采样。遇到 `needs_time_range` 时，先核对候选时间。分段读取失败时先询问是否允许下载整片。
+
+B 站支持按分 P 定位。小红书、抖音、快手、YouTube 和 TikTok 可利用简介中的时间目录，需链接有效且平台允许读取。各平台都可用 `search_start` 和 `search_end` 限定步骤或小问的搜索区间（秒）。B 站和 YouTube 结果中的 `play_url` 可跳回原片。定位不确定时可查看 `locator.preview_sheet` 中带时间标记的候选画面。
+
+小红书和抖音都可以直接粘贴含单条链接的 App 分享文案。小红书建议保留原始短链。抖音详情接口不可用时，VideoNote 会尝试用本机 Chrome、Edge 或已安装的 Chromium 打开公开作品页。登录受限或链接失效时会提示原因。
+
+运行 `videonote setup`，进入「视频理解 → 辅助模型」，选择仅用当前助手（默认）、WeMM 本地 GGUF 权重、Google Gemini API、本机服务或远程 HTTPS 服务。使用 `videonote wemm list` 查看本地权重与 GPU 计算测试结果。[WeMM 加速说明](docs/04-使用手册.md#wemm-的-gpu-加速)涵盖 Apple Metal、Linux / WSL2 CUDA 和 CPU 模式。[通用中转站](docs/04-使用手册.md#使用中转站或自定义-api)支持用 API 地址和密钥拉取模型列表，或手填任意模型 ID。按协议发送截图与字幕、仅字幕或含可用原声的 MP4。详见[配置与调用示例](docs/04-使用手册.md#视频理解与素材策略)。
 
 ## 导出格式
 

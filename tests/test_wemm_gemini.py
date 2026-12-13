@@ -24,6 +24,7 @@ def bundle(tmp_path, monkeypatch):
     monkeypatch.setenv("VIDEONOTE_MODEL_DIR", str(tmp_path))
     monkeypatch.setenv("VIDEONOTE_CONFIG_DIR", str(tmp_path / "config"))
     monkeypatch.delenv("VIDEONOTE_VIDEO_DEPLOYMENT", raising=False)
+    monkeypatch.delenv("VIDEONOTE_WEMM_GPU_LAYERS", raising=False)
     values = {f: b"GGUF" + f.encode() for f in wemm_models.FILES}
     manifest = tuple(
         (len(data), hashlib.sha256(data).hexdigest()) for data in values.values()
@@ -76,6 +77,119 @@ def test_native_activation_requires_runtime(bundle, monkeypatch):
         )
 
 
+def native_wizard(*answers, folder="", device="auto"):
+    inq = Mock()
+    inq.select.return_value.execute.side_effect = ["native", "2B", device]
+    inq.text.return_value.execute.side_effect = [folder]
+    inq.confirm.return_value.execute.side_effect = answers
+    return inq
+
+
+def test_setup_prepares_weights_without_runner(bundle, monkeypatch, capsys):
+    monkeypatch.setattr(wemm_models, "runner", lambda: None)
+    monkeypatch.delenv("VIDEONOTE_MEDIA_MODE", raising=False)
+    original = {"video_deployment": "grid", "media_mode": "speed"}
+    cli.update_app_config(original)
+    cli._wizard_video(native_wizard(True))
+    output = capsys.readouterr().out
+    assert "下载完成" in output and "SHA-256 校验通过" in output
+    assert str(wemm_models.model_dir("2B")) in output
+    assert "未找到 wemm-native" in output and "配置未更改" in output
+    assert "速度优先" in output and "仅用当前助手" in output
+    cli._wizard_video(native_wizard())
+    assert "SHA-256 校验通过" in capsys.readouterr().out
+    assert bundle.call_count == 3
+    assert get_app_config() == original
+
+
+def test_setup_download_failure_and_cancel(bundle, monkeypatch, capsys):
+    monkeypatch.setattr(wemm_models, "runner", lambda: None)
+    cli._wizard_video(native_wizard(False))
+    assert "已取消下载" in capsys.readouterr().out
+    bundle.assert_not_called()
+    bundle.side_effect = OSError("private URL")
+    cli._wizard_video(native_wizard(True))
+    output = capsys.readouterr().out
+    assert "下载 language.gguf 失败" in output and "配置未保存" in output
+    assert "private URL" not in output
+    assert not get_app_config()
+
+
+def test_setup_native_activation_is_optional(bundle, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(wemm_models, "runner", lambda: "/bin/wemm-native")
+    folder = str(wemm_models.download("2B").rename(tmp_path / "existing"))
+    cli._wizard_video(native_wizard(False, folder=folder))
+    assert "配置未更改" in capsys.readouterr().out
+    assert not get_app_config()
+    cli._wizard_video(native_wizard(True, False, folder=folder, device="cpu"))
+    output = capsys.readouterr().out
+    assert "已找到 wemm-native" in output and "/bin/wemm-native" in output
+    assert "已保存视频配置" in output and "WeMM-Video-2B" in output
+    assert "未测试" in output
+    assert video_settings(get_app_config()) == VideoSettings(
+        "native", "gguf", model="2B", weights_dir=folder, device="cpu"
+    )
+    assert bundle.call_count == 3
+
+
+def test_setup_failed_inference_keeps_weights_and_config(bundle, monkeypatch, capsys):
+    from app.services import video_analysis
+
+    monkeypatch.setattr(wemm_models, "runner", lambda: "/bin/wemm-native")
+    monkeypatch.setattr(
+        video_analysis, "test_connection", Mock(side_effect=RuntimeError("推理失败"))
+    )
+    cli._wizard_video(native_wizard(True, True, True))
+    output = capsys.readouterr().out
+    assert "SHA-256 校验通过" in output and "推理失败" in output
+    assert "视频配置未保存" in output and "已保存视频配置" not in output
+    assert wemm_models.installed("2B", verify=True) and not get_app_config()
+
+
+def test_invalid_gpu_override_only_blocks_activation(bundle, monkeypatch, capsys):
+    monkeypatch.setattr(wemm_models, "runner", lambda: "/bin/wemm-native")
+    monkeypatch.setenv("VIDEONOTE_WEMM_GPU_LAYERS", "invalid")
+    cli._wizard_video(native_wizard(True, True))
+    output = capsys.readouterr().out
+    assert "下载完成" in output and "GPU_LAYERS" in output and "配置未保存" in output
+    assert wemm_models.installed("2B", verify=True) and not get_app_config()
+
+
+def test_setup_video_env_override_and_save_error(bundle, monkeypatch, capsys):
+    monkeypatch.setenv("VIDEONOTE_MEDIA_MODE", "speed")
+    inq = Mock()
+    inq.select.return_value.execute.side_effect = ["mode", "quality", "back", "grid", "grid"]
+    cli._video_menu(inq)
+    cli._wizard_video(inq)
+    output = capsys.readouterr().out
+    assert "当前视频配置：速度优先" in output and "环境变量" in output
+    assert get_app_config()["media_mode"] == "quality"
+    monkeypatch.setattr(cli, "update_app_config", Mock(side_effect=OSError("只读目录")))
+    cli._wizard_video(inq)
+    output = capsys.readouterr().out
+    assert "配置未保存" in output and "只读目录" in output
+    assert "已保存视频配置" not in output
+
+
+def test_video_result_visible_before_menu_redraw(bundle, monkeypatch, capsys):
+    inq = Mock()
+    inq.select.return_value.execute.side_effect = ["interval", "engine", "grid", "back"]
+    inq.text.return_value.execute.return_value = "5"
+    monkeypatch.setattr(cli, "_llm_status_text", lambda: "")
+    monkeypatch.setattr(
+        cli, "_show_header", lambda *_: print("REDRAW", file=sys.stdout)
+    )
+    monkeypatch.setattr("builtins.input", lambda prompt: print(prompt, file=sys.stdout))
+    cli._video_menu(inq)
+    output = capsys.readouterr().out
+    assert (
+        output.index("已保存视频配置")
+        < output.index("按回车返回")
+        < output.rindex("REDRAW")
+    )
+    assert get_app_config()["video_interval"] == 5
+
+
 @pytest.mark.skipif(os.name == "nt", reason="POSIX CLI fixture")
 @pytest.mark.parametrize("audio", [False, True])
 def test_existing_directory_and_native_process(bundle, tmp_path, monkeypatch, audio):
@@ -85,6 +199,11 @@ def test_existing_directory_and_native_process(bundle, tmp_path, monkeypatch, au
 import json,sys
 from pathlib import Path
 args = sys.argv[1:]
+if args == ['--videonote-probe']:
+    print(json.dumps(dict(gpu=True,backend="CUDA",device="test")))
+    sys.exit(0)
+assert args[args.index('--gpu-layers')+1]=='99'
+print('offloaded 21/21 layers to GPU', file=sys.stderr)
 def file(flag):
     return Path(args[args.index(flag)+1])
 assert file('--model').name=='language.gguf'
@@ -104,6 +223,7 @@ file('--output').write_text(json.dumps(dict(status='completed',text='blue')))
     )
     provider = create_provider(video_settings(get_app_config()))
     assert provider.analyze(b"clip", has_audio=audio, question="Which color?") == "blue"
+    assert provider.last_device == "GPU 已加载 21/21 层"
     event = threading.Event()
     event.set()
     with pytest.raises(TaskCancelledError):
@@ -116,8 +236,8 @@ def test_gemini_setup_and_video(tmp_path, monkeypatch):
     for k in ("DEPLOYMENT", "GEMINI_API_KEY", "GEMINI_MODEL"):
         monkeypatch.delenv("VIDEONOTE_VIDEO_" + k, raising=False)
     inq = Mock()
-    inq.select.return_value.execute.side_effect = ["auto", "gemini"] * 2
-    inq.text.return_value.execute.side_effect = [GEMINI_DEFAULT, GEMINI_DEFAULT, "6"]
+    inq.select.return_value.execute.side_effect = ["gemini"] * 2
+    inq.text.return_value.execute.side_effect = [GEMINI_DEFAULT, GEMINI_DEFAULT]
     inq.secret.return_value.execute.return_value = "test-credential"
     inq.confirm.return_value.execute.side_effect = [False, True, False]
     cli._wizard_video(inq)

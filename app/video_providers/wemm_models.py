@@ -120,7 +120,7 @@ def installed(size: str, directory: str = "", *, verify=False) -> bool:
     )
 
 
-def download(size: str) -> Path:
+def download(size: str, *, tqdm_class=None) -> Path:
     from huggingface_hub import hf_hub_download
 
     folder = model_dir(size)
@@ -144,6 +144,7 @@ def download(size: str) -> Path:
                 local_dir=str(folder),
                 token=False,
                 force_download=dest.exists(),
+                **({"tqdm_class": tqdm_class} if tqdm_class else {}),
             )
         except Exception:  # noqa: BLE001 - hub exceptions may include signed URLs
             raise RuntimeError(

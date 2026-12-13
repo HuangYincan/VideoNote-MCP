@@ -12,9 +12,10 @@ from urllib.parse import parse_qs, urlparse
 
 from app.downloaders.common import public_get_retry
 from app.utils.local_paths import LocalPathPolicy, coerce_local_path
-from app.utils.media_source import detect_platform
+from app.utils.media_source import detect_platform, share_url
 from app.utils.url_safety import (
     assert_public_http_url,
+    host_matches,
     public_replay_url,
     sanitize_error_text,
     sanitize_url,
@@ -39,7 +40,7 @@ def inspect_video(
     失败 {ok: False, error}，不抛给调用方。
     local_paths 可注入入口的数据目录策略；独立调用默认读取已配置的环境，不启动 MCP。
     """
-    raw = (url or "").strip()
+    raw = share_url(url)
     if not raw:
         return {"ok": False, "error": "url 为空"}
     try:
@@ -231,13 +232,16 @@ def _inspect_xiaohongshu(url: str) -> dict:
     except ValueError as exc:
         return {"ok": False, "platform": "xiaohongshu", "error": sanitize_error_text(exc)}
     except Exception as exc:  # noqa: BLE001
-        logger.warning("inspect 小红书失败: %s", exc)
+        logger.warning("inspect 小红书失败: %s", sanitize_error_text(exc))
         return {"ok": False, "platform": "xiaohongshu", "error": sanitize_error_text(exc)}
     finally:
         auth.close()
 
     vid = note.note_id or extract_video_id(note.page_url or url, "xiaohongshu")
-    page_url = note.page_url or url
+    # A resolved long URL often requires xsec_token. Preserve the public
+    # short link so the next call can resolve it without disclosing the token.
+    is_short = host_matches(url, "xhslink.com", "xhslink.cn")
+    page_url = sanitize_url(url)
     if not note.video_url:
         return {
             "ok": False,
@@ -260,7 +264,8 @@ def _inspect_xiaohongshu(url: str) -> dict:
                 "p": 1,
                 "title": note.title,
                 "duration": note.duration or None,
-                "url": public_replay_url(page_url) or sanitize_url(page_url),
+                "url": page_url,
+                **({"use_original_url": True} if not is_short and "xsec_token" in url.lower() else {}),
                 "video_id": vid,
             }
         ],

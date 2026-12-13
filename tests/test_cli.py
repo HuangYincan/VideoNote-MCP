@@ -984,7 +984,7 @@ class _FakeInq:
         assert got_kind == kind, f"期望 {got_kind!r}，但调用的是 {kind!r}"
         return value
 
-    def select(self, message, choices=None, keybindings=None):
+    def select(self, message, choices=None, keybindings=None, default=None):
         return _InqResult(self._next("select"))
 
     def confirm(self, message, default=False, keybindings=None):
@@ -1019,7 +1019,7 @@ class TestSetupCookieMenu:
 
         cli._wizard(_MenuInq())
         names = captured[0]
-        assert names == ["① Agent 客户端", "② 语音转写引擎", "③ 平台登录", "④ 其他", "⑤ 任务管理", "⑥ 关于与更新", "✔ 完成 / 退出"]
+        assert names == ["Agent 管理", "平台登录", "语音转写", "视频理解", "笔记与导出", "任务管理", "关于与更新", "退出"]
         assert all("（" not in name and "）" not in name for name in names)
         assert not any("LLM 供应商" in name for name in names)
 
@@ -1040,7 +1040,7 @@ class TestSetupCookieMenu:
         cli._wizard(inq)
         assert calls == [(Path(os.environ["VIDEONOTE_CONFIG_DIR"]), inq)]
 
-    @pytest.mark.parametrize("key", ["\x03", "\x1b[D"])
+    @pytest.mark.parametrize("key", ["\x03", "\x1b"])
     def test_main_menu_real_interrupt_keys(self, key):
         from InquirerPy import inquirer
         from prompt_toolkit.application import create_app_session
@@ -1052,17 +1052,19 @@ class TestSetupCookieMenu:
             with pytest.raises(KeyboardInterrupt):
                 cli._wizard(inquirer)
 
-    def test_other_menu_contains_mllm_with_current_status(self):
+    def test_notes_and_video_have_separate_settings(self):
         captured = []
 
-        class _OtherMenuInq:
+        class _SectionInq:
             def select(self, message, choices=None, keybindings=None, **kwargs):
                 captured.append([choice["name"] for choice in choices])
                 return _InqResult("back")
 
-        cli._wizard_other(_OtherMenuInq())
-        assert captured[0][0] == "MLLM供应商（未配置供应商）"
-        assert "④ 其他" not in captured[0]
+        cli._notes_menu(_SectionInq())
+        cli._video_menu(_SectionInq())
+        assert captured[0][1].split() == ["总结模型", "未填密钥"]
+        assert not any("视频引擎" in name for name in captured[0])
+        assert [item.split()[0] for item in captured[1][:4]] == ["辅助模型", "素材策略", "计算设备", "抽帧间隔"]
 
 
 class TestWizardProviderCli:

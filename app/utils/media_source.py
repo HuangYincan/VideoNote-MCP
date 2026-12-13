@@ -1,4 +1,5 @@
 """Platform detection shared by metadata inspection and the processing pipeline."""
+import re
 from pathlib import Path
 from typing import Optional
 
@@ -23,7 +24,7 @@ def _match_platform_host(u: str) -> Optional[str]:
 
     s = u if "://" in u else f"http://{u}"
     try:
-        host = urlparse(s).netloc.lower().split(":")[0].rstrip(".")
+        host = (urlparse(s).hostname or "").lower().rstrip(".")
     except Exception:
         return None
     if not host:
@@ -34,6 +35,19 @@ def _match_platform_host(u: str) -> Optional[str]:
     return None
 
 
+def share_url(value: str) -> str:
+    """Accept a single link copied with the mobile app's surrounding share text."""
+    raw = (value or "").strip()
+    if raw.startswith(("file:", "/", "./", "../", "~/")):
+        return raw
+    matches = re.findall(r"""https?://[^\s<>"'`，。！？【】《》]+""", raw, flags=re.I)
+    if len(matches) == 1:
+        candidate = matches[0].rstrip(".,;!)]}）】")
+        if _match_platform_host(candidate) in ("douyin", "xiaohongshu"):
+            return candidate
+    return raw
+
+
 def detect_platform(url: str) -> str:
     """从 URL / 本地路径识别平台（无任务/引擎初始化）。
 
@@ -41,10 +55,10 @@ def detect_platform(url: str) -> str:
     只有 yt-dlp 也解析失败时，调用方才用 handoff_result 把任务交给 Agent 接手。
     空 url 仍 raise ValueError。
     """
-    u = (url or "").strip().lower()
+    u = share_url(url).lower()
     if not u:
         raise ValueError("url 为空")
-    if u.startswith(("file:", "/", "./", "../", "~/")) or Path(u).expanduser().exists():
+    if u.startswith(("file:", "/", "./", "../", "~/")) or ("://" not in u and Path(u).expanduser().exists()):
         return "local"
     return _match_platform_host(u) or "generic"
 

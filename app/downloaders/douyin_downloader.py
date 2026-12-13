@@ -12,6 +12,7 @@ from pydantic import BaseModel
 from app.downloaders.base import Downloader
 from app.downloaders.common import stream_download
 from app.downloaders.douyin_helper.abogus import ABogus
+from app.downloaders.douyin_page import cached_public_info, public_video_info
 from app.enmus.note_enums import DownloadQuality
 from app.exceptions.task import TaskCancelledError, check_cancel
 from app.models.audio_model import AudioDownloadResult
@@ -208,6 +209,10 @@ class DouyinDownloader(Downloader):
         aweme_id = self.extract_video_id(video_url)
         if aweme_id and aweme_id in self._info_cache:
             return self._info_cache[aweme_id]
+        if aweme_id:
+            cached = cached_public_info(aweme_id)
+            if cached is not None:
+                return cached
         try:
             kwargs = self.headers_config
             base_params = BaseRequestModel().model_dump()
@@ -234,7 +239,20 @@ class DouyinDownloader(Downloader):
             response = public_get(full_url, headers=kwargs, timeout=(5, 10))
             check_cancel(cancel_event)
 
-            result = response.json()
+            try:
+                result = response.json()
+            except ValueError:
+                # The API may be unavailable even for a public desktop page.
+                # Use only that public page, never a logged-in browser profile.
+                if response.status_code != 403 and not (response.status_code == 200 and not response.content.strip()):
+                    raise ValueError("抖音未返回有效视频详情，请在官网检查链接和登录状态") from None
+                check_cancel(cancel_event)
+                logger.info("抖音详情接口不可用，正在通过浏览器读取公开作品信息")
+                result = public_video_info(aweme_id, cancel_event)
+            check_cancel(cancel_event)
+            detail = result.get("aweme_detail") if isinstance(result, dict) else None
+            if aweme_id and isinstance(detail, dict) and str(detail.get("aweme_id")) != aweme_id:
+                raise ValueError("抖音返回的作品 ID 与请求不符，已停止读取")
             if aweme_id:
                 self._info_cache[aweme_id] = result
             return result

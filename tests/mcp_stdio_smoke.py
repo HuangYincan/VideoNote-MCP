@@ -1,10 +1,13 @@
 """隔离 stdio 冒烟：源码/wheel，验证 11 工具、预检、转写导出与模板；不下载视频/模型。"""
 import argparse
 import asyncio
+import base64
 import hashlib
 import json
 import os
+import shutil
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import zipfile
@@ -73,6 +76,52 @@ async def smoke_artifacts(session: ClientSession, data: Path):
     assert not failed["ok"] and "FAILED" in failed["error"]
 
 
+async def smoke_segment(session: ClientSession, data: Path):
+    if not all(shutil.which(name) for name in ("ffmpeg", "ffprobe")):
+        print("Skipping offline clip test (requires FFmpeg and ffprobe)")
+        return
+    source = data / "片段源.mp4"
+    subprocess.run([
+        "ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+        "testsrc2=size=256x144:duration=4:rate=10", "-f", "lavfi", "-i",
+        "sine=duration=4", "-c:v", "libx264", "-c:a", "aac", str(source),
+    ], check=True)
+    job = payload(await session.call_tool("inspect_video_segment", {
+        "video_url": str(source), "start": 0.5, "end": 2.5,
+    }))
+    params = {"task_id": job["task_id"]}
+    for _ in range(100):
+        reply = await session.call_tool("task", params)
+        assert len(reply.content) == 1
+        state = payload(reply)
+        if state["status"] in ("SUCCESS", "FAILED", "CANCELLED"):
+            break
+        await asyncio.sleep(0.2)
+    assert state["status"] == "SUCCESS", state
+    result = state["result"]
+    assert result["analysis_by"] == "agent" and not result["visual_analysis"]
+    assert Path(result["clip_path"]).is_file() and result["clips"][0]["has_audio"]
+    assert not result["frames"] and "sheet" not in result["clips"][0]
+    assert "agent_can_view_video=False" in str(state["next_steps"])
+    denied = await session.call_tool("inspect_video_segment", dict(params, agent_can_view_video=False))
+    assert denied.isError and "辅助模型" in denied.content[0].text
+    for kind in ("sheet", "frame", "audio"):
+        args = dict(params, action="media", media_type=kind)
+        if kind == "frame":
+            args["at"] = 1.5
+        reply = await session.call_tool("task", args)
+        meta = payload(reply)
+        assert meta["media_type"] == kind
+        assert reply.structuredContent == {"result": reply.content[0].text}
+        if kind == "frame":
+            assert meta["clip_time"] == 1
+        attachment = reply.content[1]
+        assert attachment.type == ("audio" if kind == "audio" else "image")
+        raw = base64.b64decode(attachment.data, validate=True)
+        assert raw.startswith(b"RIFF" if kind == "audio" else b"\xff\xd8\xff")
+    print("stdio OK: MP4, timestamped sheet, frame and audio")
+
+
 async def smoke(package_root: Path, data: Path):
     params = StdioServerParameters(
         command=sys.executable, args=["-m", "videonote_mcp"], cwd=str(data.parent),
@@ -91,11 +140,21 @@ async def smoke(package_root: Path, data: Path):
             for name in ("prepare_note_material", "generate_note", "batch_generate_notes"):
                 fields = next(t for t in tools.tools if t.name == name).inputSchema["properties"]
                 assert "media_mode" in fields and "intent" in fields and "api_key" not in fields
+                assert fields["use_video_model"]["default"] is False
+            segment = next(t for t in tools.tools if t.name == "inspect_video_segment")
+            assert {"video_url", "task_id", "at", "step", "allow_full_download", "locate_only", "search_start", "search_end"} <= set(segment.inputSchema["properties"])
+            assert not segment.inputSchema.get("required")
+            assert segment.inputSchema["properties"]["use_video_model"]["default"] is False
+            for tool in tools.tools:
+                if tool.name in ("inspect_video_segment", "prepare_note_material"):
+                    assert "agent_can_view_video" in tool.inputSchema["properties"]
+                    assert "只能看" in tool.description
             process = next(t for t in tools.tools if t.name == "process_media")
             assert "template" in process.inputSchema["properties"]["action"]["enum"]
             task_tool = next(t for t in tools.tools if t.name == "task")
             assert "rename" in task_tool.inputSchema["properties"]["action"]["enum"]
             assert "title" in task_tool.inputSchema["properties"]
+            assert "media" in task_tool.inputSchema["properties"]["action"]["enum"]
             health = payload(await session.call_tool("health_check"))
             config = payload(await session.call_tool("get_config"))
             assert health["project"]["repository"] == config["project"]["repository"] == REPOSITORY
@@ -106,6 +165,7 @@ async def smoke(package_root: Path, data: Path):
                 if not check["ok"]:
                     assert check["next_steps"]
             await smoke_artifacts(session, data)
+            await smoke_segment(session, data)
             resources = await session.list_resources()
             assert {"videonote://templates", "videonote://help/export"} <= {str(r.uri) for r in resources.resources}
             guide = await session.read_resource("videonote://help/export")

@@ -184,6 +184,23 @@ class ExtractIdTest(unittest.TestCase):
                 NOTE_ID,
             )
 
+    def test_short_link_head_404_get_redirects_to_login(self):
+        from app.utils.url_parser import resolve_xiaohongshu_short_url
+
+        short = "https://xhslink.com/o/test"
+        note = f"{NOTE_URL}?xsec_token=ABC"
+        page = mock.MagicMock(
+            url="https://www.xiaohongshu.com/login",
+            history=[_FakeResp(url=short), _FakeResp(url=note)],
+        )
+        page.__enter__.return_value = page
+        self.addCleanup(resolve_xiaohongshu_short_url.cache_clear)
+        with mock.patch("app.utils.url_parser.public_head", return_value=_FakeResp(404, url=short)), \
+             mock.patch("app.utils.url_parser.public_get", return_value=page) as get:
+            self.assertEqual(resolve_xiaohongshu_short_url(short), note)
+            self.assertTrue(get.call_args.kwargs["stream"])
+            page.__exit__.assert_called_once()
+
     def test_other_platform_untouched(self):
         self.assertIsNone(extract_video_id(NOTE_URL, "youtube"))
 
@@ -224,6 +241,23 @@ class ParseStateTest(unittest.TestCase):
 
 
 class FetchNoteTest(unittest.TestCase):
+    def test_unavailable_page_does_not_suggest_full_download_or_report_image(self):
+        from app.downloaders.partial import resolve_media
+
+        for path, state, hint in [
+            ("/login", {}, "要求登录"),
+            ("/404", {}, "不可访问"),
+            ("/explore/" + NOTE_ID, {"note": {}}, "未返回目标笔记"),
+            ("/explore/" + NOTE_ID, _video_state(note_id="other"), "未返回目标笔记"),
+        ]:
+            with self.subTest(path=path):
+                resp = _FakeResp(text=_html(state), url="https://www.xiaohongshu.com" + path)
+                mgr = mock.Mock()
+                mgr.get.return_value = "web_session=sess; a1=aaa"
+                auth = XiaohongshuAuth(session=_FakeSession(lambda *a, **k: resp), cookie_mgr=mgr)
+                with self.assertRaisesRegex(RuntimeError, hint):
+                    resolve_media(NOTE_URL, "xiaohongshu", XiaohongshuDownloader(auth), None)
+
     def test_success(self):
         html = _html(_video_state())
 

@@ -94,7 +94,7 @@ def test_custom_homes_and_windows_store_installation(home):
 
 
 def test_detection_does_not_create_missing_directories(home):
-    candidates = mcp_clients.clients("linux", home, {}, which=lambda _: None)
+    candidates = mcp_clients.clients("linux", home, {"XDG_DATA_DIRS": str(home)}, which=lambda _: None)
     assert not any(item.detected for item in candidates)
     assert list(home.iterdir()) == []
 
@@ -499,7 +499,7 @@ def test_installer_preview_in_isolated_process_does_not_initialize_db(home, tmp_
     assert not (home / ".cursor").exists()
 
 
-@pytest.mark.parametrize("arguments, expected", [(["--help"], "检测 MCP 客户端"),
+@pytest.mark.parametrize("arguments, expected", [(["--help"], "检测本机 Agent"),
     (["--client", "cursor", "--dry-run", "--asr", "cpu"], "预览完成")])
 def test_windows_entry_uses_utf8_with_legacy_redirected_streams(home, arguments, expected):
     root = Path(__file__).resolve().parents[1]

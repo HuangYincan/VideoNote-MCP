@@ -14,13 +14,21 @@ from videonote_mcp.mcp_clients import (
     read_config,
     save_document,
 )
-from videonote_mcp.terminal_ui import checkbox, confirm, header, message, select
+from videonote_mcp.terminal_ui import (
+    active_dashboard,
+    checkbox,
+    confirm,
+    header,
+    menu_item,
+    message,
+    select,
+)
 from videonote_mcp.terminal_ui import field as ui_field
 
-LABELS = {"enabled": "注册已启用", "disabled": "注册已禁用，可恢复", "new": "无独立注册",
-          "plugin": "插件管理，请在 Agent 中设置", "conflict": "注册名称冲突"}
-STATUS_ROLES = {"enabled": "success", "disabled": "warning", "new": "muted",
-                "plugin": "warning", "conflict": "error"}
+CARD_STATUS = {
+    "enabled": "已启用", "disabled": "已停用", "new": "未接入",
+    "plugin": "插件管理", "conflict": "名称冲突", "error": "配置待检查", "blocked": "策略限制",
+}
 
 
 @dataclass
@@ -34,6 +42,13 @@ class Registration:
     archive_raw: bytes | None = None
     enablement_raw: bytes | None = None
     enablement: dict = field(default_factory=dict)
+
+    @property
+    def display_status(self) -> str:
+        """Keep a policy restriction distinct from a reversible user toggle."""
+        if self.status in ("new", "disabled") and self.client.policy_blocked(self.name, self.document):
+            return "blocked"
+        return self.status
 
 
 @dataclass
@@ -84,7 +99,7 @@ def set_enabled(registration: Registration, enabled: bool, config: Path) -> Path
     fresh = inspect_registration(client, config)
     if (fresh.status, fresh.name, fresh.entry, fresh.archive_raw, fresh.enablement_raw) != (
             registration.status, registration.name, registration.entry, registration.archive_raw, registration.enablement_raw):
-        raise ConfigError("客户端注册状态已变化；请重新选择")
+        raise ConfigError("Agent 接入状态已变化，请重新选择")
     if registration.status not in ("enabled", "disabled"):
         raise ConfigError("此注册不能自动管理；请先安装或在 Agent 中处理插件/冲突")
     if enabled == (registration.status == "enabled"):
@@ -137,7 +152,7 @@ def prepare_uninstall(registration: Registration, config: Path) -> UninstallPlan
     fresh = inspect_registration(client, config)
     if (fresh.status, fresh.name, fresh.entry, fresh.archive_raw, fresh.enablement_raw) != (
             registration.status, registration.name, registration.entry, registration.archive_raw, registration.enablement_raw):
-        raise ConfigError("客户端注册状态已变化；请重新选择")
+        raise ConfigError("Agent 接入状态已变化，请重新选择")
     if fresh.status not in ("enabled", "disabled", "new"):
         raise ConfigError("仅卸载独立用户级注册；插件或名称冲突请在 Agent 中处理")
     raw, archive = read_config(archive_client(client, config))
@@ -192,7 +207,7 @@ def uninstall(plan: UninstallPlan, config: Path) -> tuple[Path | None, Path | No
     return saved, archive_backup
 
 
-def manage_uninstall(registrations: list[Registration], config: Path, inq=None) -> None:
+def manage_uninstall(registrations: list[Registration], config: Path, inq=None) -> bool | None:
     plans = []
     for item in registrations:
         if item.status not in ("enabled", "disabled"):
@@ -204,18 +219,23 @@ def manage_uninstall(registrations: list[Registration], config: Path, inq=None) 
     if not plans:
         message("没有可卸载的独立用户级注册。", "muted")
         return
-    selected = checkbox("选择要卸载 VideoNote 注册的平台", [
-        {"name": f"{plan.registration.client.name} — {LABELS[plan.registration.status]}",
+    selected = checkbox("选择要移除接入的 Agent", [
+        {"name": f"{plan.registration.client.name} — {CARD_STATUS[plan.registration.status]}",
          "value": plan.registration.client.key, "enabled": False} for plan in plans], inq=inq)
     chosen = [plan for plan in plans if plan.registration.client.key in selected]
     if not chosen:
-        message("未选择卸载平台。", "muted")
+        message("未选择 Agent，接入保持不变。", "muted")
         return
-    for plan in chosen:
-        ui_field(plan.registration.client.name, "删除用户级注册及禁用恢复存档", role="warning")
-    message("保留 VideoNote 程序、模型和笔记。", "muted")
-    if not confirm("卸载以上平台的 VideoNote 注册？", inq=inq):
-        return
+    return _remove_selected(chosen, config, inq)
+
+
+def _remove_selected(chosen: list[UninstallPlan], config: Path, inq):
+    target = chosen[0].registration.client.name if len(chosen) == 1 else f"这 {len(chosen)} 个 Agent"
+    if len(chosen) > 1:
+        message("、".join(plan.registration.client.name for plan in chosen))
+    message("将删除接入配置和恢复存档，保留 VideoNote 程序、模型和笔记。", "muted")
+    if not confirm(f"从 {target} 移除 VideoNote？", inq=inq):
+        return False
     for plan in chosen:
         fresh = prepare_uninstall(plan.registration, config)
         if fresh.archive_raw != plan.archive_raw:
@@ -223,93 +243,306 @@ def manage_uninstall(registrations: list[Registration], config: Path, inq=None) 
     for plan in chosen:
         try:
             saved, archive_saved = uninstall(plan, config)
-            message(f"✓ {plan.registration.client.name} 用户级注册已卸载", "success")
+            message(f"✓ 已从 {plan.registration.client.name} 移除 VideoNote 接入", "success")
             for path in (saved, archive_saved):
                 if path:
                     ui_field("原配置备份", path, role="muted")
         except (ConfigError, OSError) as exc:
             message(f"{plan.registration.client.name}：{exc}", "error")
-    message("请重启对应 Agent 或重新连接 MCP；插件、项目配置及兼容导入需在 Agent 中核对。")
+    message("请重启对应 Agent 或重新连接 MCP。")
+    return True
 
 
-def manage_enabled(registrations: list[Registration], config: Path, inq=None) -> None:
-    managed = [item for item in registrations if item.status in ("enabled", "disabled")]
+def _can_toggle(item: Registration) -> bool:
+    return item.display_status in ("enabled", "disabled")
+
+
+def manage_enabled(registrations: list[Registration], config: Path, inq=None) -> bool | None:
+    managed = [item for item in registrations if _can_toggle(item)]
     if not managed:
-        message("没有可管理的独立注册，请先选择安装平台。", "muted")
+        message("没有可切换的接入，请先选择 Agent 接入 VideoNote。", "muted")
         return
-    choices = [{"name": f"{item.client.name} — {LABELS[item.status]}", "value": item.client.key,
+    choices = [{"name": f"{item.client.name} — {CARD_STATUS[item.status]}", "value": item.client.key,
                 "enabled": item.status == "enabled"} for item in managed]
-    selected = checkbox("勾选要启用的平台；取消勾选将禁用 VideoNote", choices, inq=inq)
+    selected = checkbox("勾选启用，取消勾选停用", choices, inq=inq)
     changes = [(item, item.client.key in selected) for item in managed
                if (item.client.key in selected) != (item.status == "enabled")]
     if not changes:
         message("启用状态未变化。", "muted")
         return
-    for item, enabled in changes:
-        ui_field(item.client.name, f"{'启用' if enabled else '禁用'} VideoNote", role="success" if enabled else "warning")
-    if not confirm("应用以上变更？", inq=inq):
-        return
+    return _toggle_selected(changes, config, inq)
+
+
+def _toggle_selected(changes, config: Path, inq):
+    if len(changes) == 1:
+        item, enabled = changes[0]
+        question = f"在 {item.client.name} 中{'启用' if enabled else '停用'} VideoNote？"
+        if not enabled:
+            message("保留接入配置，稍后可以重新启用。", "muted")
+    else:
+        for item, enabled in changes:
+            ui_field(item.client.name, "启用" if enabled else "停用", role="success" if enabled else "warning")
+        question = f"应用这 {len(changes)} 项变更？"
+    if not confirm(question, inq=inq):
+        return False
     # Validate every selected snapshot before beginning any writes.
     for item, _ in changes:
         check_unchanged(item.client.path, item.raw)
     for item, enabled in changes:
         try:
             saved = set_enabled(item, enabled, config)
-            message(f"✓ {item.client.name} 注册已{'启用' if enabled else '禁用'}", "success" if enabled else "warning")
+            message(f"✓ {item.client.name} 已{'启用' if enabled else '停用'} VideoNote", "success")
             if saved:
                 ui_field("原配置备份", saved, role="muted")
         except (ConfigError, OSError) as exc:
             message(f"{item.client.name}：{exc}", "error")
     message("请重启对应 Agent 或重新连接 MCP。")
+    return True
+
+
+def _install_agents(selected, inq, *, update=False):
+    from videonote_mcp.installer import main
+
+    if not selected:
+        return False
+    if len(selected) == 1:
+        name = selected[0].name
+        question = f"更新 {name} 的 VideoNote 接入？" if update else f"为 {name} 接入 VideoNote？"
+    else:
+        message("、".join(client.name for client in selected))
+        question = f"为这 {len(selected)} 个 Agent 接入或更新 VideoNote？"
+    message("保留现有转写设置，本次不下载模型。", "muted")
+    if not confirm(question, inq=inq):
+        return False
+    args = ["--yes", "--replace", "--asr", "keep", "--no-download"]
+    for client in selected:
+        args.extend(["--client", client.key])
+    if main(args):
+        message("⚠ 有接入未完成，请查看上方提示。", "warning")
+    return True
+
+
+def _return_to_menu(inq, title="操作结果"):
+    try:
+        select(title, [menu_item("返回", "back")], "back", inq=inq)
+    except KeyboardInterrupt:
+        pass
+
+
+def _can_install(item: Registration) -> bool:
+    if item.display_status not in ("enabled", "new"):
+        return False
+    return item.client.key != "claude-code" or bool(item.client.cli)
+
+
+def _agent_detail(client: Client, config: Path, inq):
+    """Act on one Agent. Re-read its registration after each edit."""
+    current = None
+    title = f"Agent 管理 · {client.name}"
+    while True:
+        header("配置向导", title)
+        try:
+            item = inspect_registration(client, config)
+            status = item.display_status
+        except (ConfigError, OSError) as exc:
+            message(f"⚠ {exc}", "warning")
+            ui_field("配置文件", client.path)
+            _return_to_menu(inq, "配置待检查")
+            return
+
+        ui_field("VideoNote", CARD_STATUS[status])
+        choices = []
+        if item.status == "plugin":
+            message("由插件管理。请在 Agent 的插件设置中调整 VideoNote。", "muted")
+        elif item.status == "conflict":
+            message("⚠ 同名配置已被占用，请先核对配置文件。", "warning")
+        elif status == "blocked":
+            message("⚠ 请先在 Gemini CLI 的 MCP 设置中允许 VideoNote。", "warning")
+        elif client.key == "claude-code" and not client.cli:
+            message("⚠ 未找到 claude 命令，安装或更新接入需要 Claude Code CLI。", "warning")
+        elif not client.installed:
+            message("未检测到程序。请确认本机已安装此 Agent，并核对配置位置。", "warning")
+            ui_field("配置文件", client.path)
+
+        if _can_install(item):
+            label = "接入 VideoNote" if item.status == "new" else "更新接入"
+            detail = "连接到此 Agent" if item.status == "new" else "更新启动配置"
+            choices.append(menu_item(label, "install", detail, hint="验证 MCP 连接后写入配置，保留转写设置。"))
+        if status == "disabled":
+            choices.append(menu_item("启用", "enable", "恢复原有设置", hint="在此 Agent 中重新使用 VideoNote。"))
+        if status == "enabled":
+            choices.append(menu_item("停用", "disable", "保留设置，可恢复", hint="暂停此 Agent 中的 VideoNote，其他 Agent 不受影响。"))
+        choices.append(menu_item("配置详情", "details", "查看来源和路径", hint="查看发现方式、配置位置和服务名称。"))
+        if item.status in ("enabled", "disabled"):
+            choices.append(menu_item("移除接入", "remove", "删除注册和存档", hint="保留程序、笔记和模型。再次使用需要重新接入。"))
+        back = menu_item("返回", "back", hint="返回 Agent 列表。")
+        if active_dashboard():
+            back["secondary"] = True
+        choices.append(back)
+        if current in ("enable", "disable") and _can_toggle(item):
+            current = "disable" if item.status == "enabled" else "enable"
+        if current not in {choice["value"] for choice in choices}:
+            current = None
+        try:
+            action = select("选择操作", choices, current, inq=inq)
+        except KeyboardInterrupt:
+            return
+        if action == "back":
+            return
+        current = action
+        header("配置向导", title)
+        try:
+            if action == "details":
+                source = {"cli": "命令行", "app": "桌面应用", "config": "仅发现配置文件"}
+                ui_field("发现方式", source.get(client.detected_by, "手动选择"))
+                ui_field("配置文件", client.path)
+                if item.status in ("enabled", "disabled"):
+                    ui_field("服务名称", item.name)
+                ui_field("接入状态", CARD_STATUS[status])
+                message("状态来自本机配置。连接是否生效可在 Agent 中调用 health_check 核对。", "muted")
+                _return_to_menu(inq, "配置详情")
+                continue
+            if action == "install" and _can_install(item):
+                applied = _install_agents([client], inq, update=item.status == "enabled")
+            elif action in ("enable", "disable") and _can_toggle(item):
+                applied = _toggle_selected([(item, action == "enable")], config, inq)
+            elif action == "remove":
+                applied = _remove_selected([prepare_uninstall(item, config)], config, inq)
+            else:
+                continue
+            if not applied:
+                continue
+        except KeyboardInterrupt:
+            continue
+        except (ConfigError, OSError) as exc:
+            message(f"✗ {exc}", "error")
+        _return_to_menu(inq)
+
+
+def _batch(registrations, config, inq):
+    header("配置向导", "Agent 管理 · 批量管理")
+    actions = []
+    if any(_can_install(item) for item in registrations):
+        actions.append(menu_item("安装与更新", "install"))
+    if any(_can_toggle(item) for item in registrations):
+        actions.append(menu_item("启用与停用", "manage"))
+    if any(item.status in ("enabled", "disabled") for item in registrations):
+        actions.append(menu_item("移除接入", "remove"))
+    action = select("选择操作", [*actions, menu_item("返回", "back")], inq=inq)
+    if action == "back":
+        return
+    if action == "manage":
+        if manage_enabled(registrations, config, inq) is False:
+            return
+    elif action == "remove":
+        if manage_uninstall(registrations, config, inq) is False:
+            return
+    elif action == "install":
+        from videonote_mcp.installer import choose_clients
+
+        selected = choose_clients([item.client for item in registrations if _can_install(item)],
+                                  inq=inq, title="配置向导")
+        update = any(item.client in selected and item.status == "enabled" for item in registrations)
+        if not _install_agents(selected, inq, update=update):
+            return
+    _return_to_menu(inq)
+
+
+def _agent_card(client, status):
+    label = CARD_STATUS[status]
+    if not client.installed:
+        label = "仅配置 · " + label
+    hint = {
+        "enabled": "已写入此 Agent 的配置。按 Enter 管理接入。",
+        "disabled": "按 Enter 恢复或移除接入。",
+        "new": "按 Enter 查看如何接入 VideoNote。",
+        "plugin": "由插件管理。按 Enter 查看说明。",
+        "conflict": "同名配置已被占用。按 Enter 查看详情。",
+        "error": "无法读取或确定配置。按 Enter 查看原因。",
+        "blocked": "当前 Agent 限制了接入。按 Enter 查看原因。",
+    }[status]
+    if not client.installed:
+        hint = "只找到配置，未检测到程序。按 Enter 查看详情。"
+    card = menu_item(client.name, client.key, label, hint=hint)
+    if active_dashboard():
+        card["status"] = status
+    return card
 
 
 def wizard(config: Path, inq=None) -> None:
+    current = None
     while True:
-        header("配置向导", "① Agent 客户端")
+        header("配置向导", "Agent 管理")
         available = clients(sys.platform, Path.home(), dict(os.environ))
-        registrations = []
+        registrations, visible, manual = [], [], []
         for client in available:
             try:
                 item = inspect_registration(client, config)
+                # Validate access rules before offering write actions.
+                status = item.display_status
+            except (ConfigError, OSError):
+                visible.append((client, "error"))
+                continue
+            if client.detected or item.status != "new":
                 registrations.append(item)
-                if client.detected or item.status != "new":
-                    ui_field(client.name, LABELS[item.status], role=STATUS_ROLES[item.status])
-            except (ConfigError, OSError) as exc:
-                message(f"  {client.name}：{exc}", "error")
-        message("\n管理当前用户的 VideoNote MCP；项目注册和插件请在 Agent 中管理。", "muted")
-        try:
-            action = select("Agent 客户端设置", [
-                {"name": "启用的平台（多选）", "value": "manage"},
-                {"name": "安装 / 更新平台（多选）", "value": "install"},
-                {"name": "卸载 VideoNote 注册（多选）", "value": "uninstall"},
-                {"name": "返回", "value": "back"},
-            ], "manage", inq=inq)
-            if action == "back":
-                return
-            if action == "manage":
-                manage_enabled(registrations, config, inq)
-            elif action == "uninstall":
-                manage_uninstall(registrations, config, inq)
+                visible.append((client, status))
             else:
-                candidates = [item for item in registrations if item.status in ("new", "enabled")]
-                if not candidates:
-                    message("没有可安装的平台；已禁用的平台可从启用菜单恢复。", "muted")
-                    continue
-                from videonote_mcp.installer import choose_clients, main
+                manual.append(client)
 
-                selected = choose_clients([item.client for item in candidates], inq=inq, title="配置向导")
-                if selected and confirm("准备运行环境并安装 / 更新所选平台？", inq=inq):
+        # Keep the order stable as an Agent is enabled or disabled.
+        visible.sort(key=lambda pair: not pair[0].installed)
+        count = sum(client.installed for client, _ in visible)
+        enabled = sum(client.installed and status == "enabled" for client, status in visible)
+        if visible:
+            summary = f"检测到 {count} 个 Agent  ·  已启用 {enabled}"
+            if len(visible) > count:
+                summary += f"  ·  仅配置 {len(visible) - count}"
+            message(summary, "muted")
+        else:
+            message("暂未检测到支持的 Agent。可手动添加，或安装后重新检测。", "muted")
 
-                    arguments = ["--yes", "--replace", "--asr", "keep", "--no-download"]
-                    for client in selected:
-                        arguments.extend(["--client", client.key])
-                    if main(arguments):
-                        message("部分平台安装失败；请查看上方诊断。", "warning")
-        except (EOFError, KeyboardInterrupt):
-            return
-        except (ConfigError, OSError) as exc:
-            message(str(exc), "error")
+        choices = [_agent_card(client, status) for client, status in visible]
+        tools = []
+        if manual:
+            tools.append(menu_item("手动添加", "manual", hint="找不到常用的 Agent？从支持列表中选择。"))
+        if sum(item.status in ("enabled", "disabled") or _can_install(item) for item in registrations) >= 2:
+            tools.append(menu_item("批量管理", "batch", hint="为多个 Agent 一起安装、启停或移除接入。"))
+        refresh_hint = "已重新检测，列表已更新。" if current == "refresh" else "重新查找本机程序并读取接入状态。"
+        tools += [menu_item("重新检测", "refresh", hint=refresh_hint),
+                  menu_item("返回", "back")]
+        if choices and active_dashboard():
+            for tool in tools:
+                tool["secondary"] = True
+        choices.extend(tools)
+        if current not in {choice["value"] for choice in choices}:
+            current = None
         try:
-            select("继续", [{"name": "返回 Agent 客户端设置", "value": "back"}], "back", inq=inq)
+            choice = select("Agent 管理", choices, current, inq=inq)
         except (EOFError, KeyboardInterrupt):
             return
+        if choice == "back":
+            return
+        current = choice
+        try:
+            if choice == "refresh":
+                continue
+            if choice == "batch":
+                _batch(registrations, config, inq)
+                continue
+            if choice == "manual":
+                header("配置向导", "Agent 管理 · 手动添加")
+                message("仅选择你已安装的 Agent。确认接入后才会修改配置。", "muted")
+                choice = select("选择 Agent", [menu_item(c.name, c.key) for c in manual]
+                                + [menu_item("返回", "back")], inq=inq)
+                if choice == "back":
+                    continue
+            client = next((c for c in available if c.key == choice), None)
+            if client:
+                _agent_detail(client, config, inq)
+                if current != "manual" or client.path.is_file():
+                    current = client.key
+        except KeyboardInterrupt:
+            continue
+        except (ConfigError, OSError) as exc:
+            message(f"✗ {exc}", "error")
+            _return_to_menu(inq)

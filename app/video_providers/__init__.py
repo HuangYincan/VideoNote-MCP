@@ -15,6 +15,7 @@ class VideoSettings:
     api_key: str = field(default="", repr=False)
 
     weights_dir: str = field(default="", repr=False)
+    device: str = "auto"
 
     @property
     def gateway(self):
@@ -33,11 +34,17 @@ class VideoSettings:
     def __post_init__(self):
         if self.deployment == "grid":
             return
+        if not all(isinstance(item, str) for item in (
+            self.model, self.base_url, self.api_key, self.weights_dir, self.protocol, self.device,
+        )):
+            raise ValueError("视频模型设置格式无效，请重新选择辅助模型")
         if self.deployment == "native":
             from .wemm_models import BUNDLES
 
             if self.model not in BUNDLES:
                 raise ValueError("未知的 WeMM GGUF 规格")
+            if self.device not in ("auto", "cpu", "gpu"):
+                raise ValueError("WeMM 计算设备必须为 auto / cpu / gpu")
             return
         if self.deployment == "gemini":
             if not self.api_key or not re.fullmatch(

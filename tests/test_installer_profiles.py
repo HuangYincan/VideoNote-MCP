@@ -39,9 +39,9 @@ def registered(home, key, environment, command="uvx", args=None):
     return client
 
 
-def choose(monkeypatch, existing, installation=None, answer="keep", hardware=CPU, model=None):
+def choose(monkeypatch, existing, installation=None, answer=("details", "back", "keep"), hardware=CPU, model=None):
     inq = Mock()
-    inq.select.return_value.execute.return_value = answer
+    inq.select.return_value.execute.side_effect = answer
     monkeypatch.setattr(terminal_ui, "prompts", lambda: inq)
     result = installer.choose_asr(SimpleNamespace(asr=None, model=model), hardware, existing, installation or {}, True)
     return result, inq
@@ -56,13 +56,14 @@ def test_keep_shows_settings_and_sources_and_does_not_reprompt_for_model(monkeyp
     result, inq = choose(monkeypatch, existing, {"env": {"VIDEONOTE_TRANSCRIBER_DEVICE": "cpu",
                                                        "PRIVATE_TOKEN": "dummy-secret-must-not-appear"}})
     assert result == ("fast-whisper", "saved/custom-whisper", "cpu", False)
-    assert inq.select.call_count == 1
+    assert [c.kwargs["message"] for c in inq.select.call_args_list] == ["选择转写方案", "查看完成", "选择转写方案"]
     out = capsys.readouterr().out
     for expected in ("引擎：fast-whisper（配置文件）", "模型尺寸：saved/custom-whisper（配置文件）",
                      "设备设置：CPU", "音频预处理：关（配置文件）", "说话人分离：开（配置文件）", "说话人数：2"):
         assert expected in out
     assert "dummy-secret-must-not-appear" not in out
-    assert "saved/custom-whisper" in next(c["name"] for c in inq.select.call_args.kwargs["choices"] if c["value"] == "keep")
+    assert "当前：fast-whisper · saved/custom-whisper" in out
+    assert "保留现有" == next(c["name"] for c in inq.select.call_args.kwargs["choices"] if c["value"] == "keep")
 
 
 def test_installation_record_is_visible_fallback_when_config_missing(monkeypatch, capsys):
@@ -72,10 +73,10 @@ def test_installation_record_is_visible_fallback_when_config_missing(monkeypatch
 
 
 def test_explicit_model_override_is_shown_and_applied(monkeypatch, capsys):
-    result, inq = choose(monkeypatch, {"transcriber_type": "fast-whisper", "whisper_model_size": "medium"}, model="base")
+    result, inq = choose(monkeypatch, {"transcriber_type": "fast-whisper", "whisper_model_size": "medium"}, answer=["keep"], model="base")
     assert result[1] == "base" and inq.select.call_count == 1
     out = capsys.readouterr().out
-    assert "模型尺寸：medium" in out and "--model 指定 base" in out
+    assert "当前：fast-whisper · medium" in out and "指定模型：base" in out
 
 
 def test_cloud_summary_uses_actual_remote_model_not_whisper_backup(monkeypatch, capsys):
@@ -96,12 +97,12 @@ def test_mlx_summary_shows_apple_gpu_even_with_cpu_marker(monkeypatch, capsys):
 
 
 def test_first_install_does_not_claim_saved_settings(monkeypatch, capsys):
-    result, inq = choose(monkeypatch, {})
+    result, inq = choose(monkeypatch, {}, answer=["auto", "small"])
     assert result[:2] == ("fast-whisper", "small")
-    choice = next(c for c in inq.select.call_args.kwargs["choices"] if c["value"] == "keep")
-    assert "尚无保存的设置" in choice["name"]
-    out = capsys.readouterr().out
-    assert "程序默认" in out and "未明确设置" in out
+    menu = inq.select.call_args_list[0].kwargs
+    assert menu["default"] == "auto"
+    assert [c["value"] for c in menu["choices"]] == ["auto", "skip"]
+    assert "当前：" not in capsys.readouterr().out
 
 
 def test_agent_env_legacy_settings_and_paths_are_reused(tmp_path):

@@ -39,7 +39,7 @@ class ScriptedPrompts:
         self.answers = iter(answers)
         self.choices = []
 
-    def select(self, message, choices, keybindings):
+    def select(self, message, choices, keybindings, default=None):
         self.choices.append(choices)
         answer = next(self.answers)
         if isinstance(answer, BaseException):
@@ -133,13 +133,13 @@ def test_long_content_pagination_and_back(task, capsys, monkeypatch):
     assert "正文第 0 行" in output and "正文第 29 行" in output
 
 
-def test_left_key_cancels_detail_then_returns_to_task_list(task):
+def test_escape_cancels_detail_then_returns_to_task_list(task):
     inq = ScriptedPrompts(["demo", KeyboardInterrupt(), "back"])
     cli._wizard_data_list(inq)
     assert inq.choices[-1][0]["value"] == "demo"
 
 
-@pytest.mark.parametrize("key", ["\x03", "\x1b[D"])
+@pytest.mark.parametrize("key", ["\x03", "\x1b"])
 def test_real_interrupt_keys_return_from_details(task, key):
     from InquirerPy import inquirer
     from prompt_toolkit.application import create_app_session

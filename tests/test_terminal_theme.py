@@ -61,21 +61,22 @@ def test_shared_theme_keeps_values_bindings_and_secret_prompts(terminal, monkeyp
     from InquirerPy import inquirer
 
     factory = Mock()
-    original = getattr(inquirer, kind)
-    setattr(inquirer, kind, factory)
-    try:
-        choices = [{"name": "Codex — 注册已启用", "value": "codex", "enabled": True}]
-        kwargs = {"message": "选择", "keybindings": terminal_ui.BACK_KEYS}
-        if kind in ("select", "checkbox"):
-            kwargs["choices"] = choices
-        getattr(terminal_ui.prompts(), kind)(**kwargs)
-        options = factory.call_args.kwargs
-        assert options["style"].dict["pointer"] == "bg:ansiyellow ansiblack bold"
-        assert options["keybindings"] is terminal_ui.BACK_KEYS
-        if "choices" in kwargs:
-            assert options["choices"] is choices and "\x1b" not in choices[0]["name"]
-    finally:
-        setattr(inquirer, kind, original)
+    factory_name = "select" if kind == "confirm" else kind
+    monkeypatch.setattr(inquirer, factory_name, factory)
+    choices = [{"name": "Codex — 注册已启用", "value": "codex", "enabled": True}]
+    kwargs = {"message": "选择", "keybindings": terminal_ui.BACK_KEYS}
+    if kind in ("select", "checkbox"):
+        kwargs["choices"] = choices
+    getattr(terminal_ui.prompts(), kind)(**kwargs)
+    options = factory.call_args.kwargs
+    assert options["style"].dict["pointer"] == "ansicyan bold"
+    assert options["keybindings"] is terminal_ui.BACK_KEYS
+    if "choices" in kwargs:
+        assert options["choices"] is choices and "\x1b" not in choices[0]["name"]
+    if kind == "confirm":
+        assert [c["value"] for c in options["choices"]] == [True, False]
+        assert not options["default"]
+    assert terminal_ui.BACK_KEYS == {"interrupt": [{"key": "escape"}, {"key": "c-c"}]}
 
 
 def test_profile_paths_are_shown_once_and_mlx_device_is_not_cpu(tmp_path, monkeypatch, capsys):

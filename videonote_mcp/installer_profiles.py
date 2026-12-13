@@ -2,7 +2,6 @@
 import hashlib
 import json
 import os
-import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -239,27 +238,32 @@ def pick_profile(root, data, config, selected, env, home, interactive) -> Profil
     candidates = discover_profiles(root, data, config, selected, env, home)
     if len(candidates) == 1:
         result = candidates[0]
-        if result.detected:
+        if result.detected and not interactive:
             field("沿用配置", result.source)
             field("配置目录", result.config)
         return result
-    message("检测到多套现有配置，请选择本次安装使用的配置目录 / 环境。", "warning")
+    if interactive:
+        from videonote_mcp.terminal_ui import header
+
+        header("安装向导", "2/3  配置来源")
+    message("检测到多套配置，请选择要沿用的一套。", "warning")
     choices = []
     for index, item in enumerate(candidates):
         values = asr_values(item.settings, item.installation, item.environment)
         engine, size = values['engine'][0], values['size'][0]
         message(f"\n  {index + 1}. {item.source}", "section")
         field("配置目录", item.config, indent="     ")
-        field("数据目录", item.data, indent="     ")
-        field("转写引擎", engine, indent="     ")
-        field("模型尺寸" if engine in ("mlx-whisper", "fast-whisper") else "Whisper 备用尺寸", size, indent="     ")
+        if item.config != item.data / "config":
+            field("数据目录", item.data, indent="     ")
+        field("转写", f"{engine} · {size}" if engine in ("mlx-whisper", "fast-whisper") else engine, indent="     ")
         field("设备", device_label(engine, values['device']), indent="     ")
-        field("音频预处理", "开" if values['enable_preprocess'][0] else "关", indent="     ")
-        field("说话人分离", "开" if values['diarization'][0] else "关", indent="     ")
+        extras = [label for key, label in (("enable_preprocess", "音频预处理"), ("diarization", "说话人分离")) if values[key][0]]
+        if extras:
+            field("已启用", " · ".join(extras), indent="     ")
         if item.environment.get("VIDEONOTE_MODEL_DIR"):
             field("模型目录", item.environment["VIDEONOTE_MODEL_DIR"], indent="     ")
-        choices.append({"name": f"{index + 1}. {item.source} — {engine} / {size}", "value": index})
-    print("", file=sys.stdout)
+        choices.append({"name": f"配置 {index+1} · {engine}", "value": index})
+    message("")
     if not interactive:
         raise ConfigError("多套历史转写设置不一致；请先用 VIDEONOTE_CONFIG_DIR / VIDEONOTE_DATA_DIR 指定目录，"
                           "并用 TRANSCRIBER_TYPE / WHISPER_MODEL_SIZE 指定冲突的环境默认值")

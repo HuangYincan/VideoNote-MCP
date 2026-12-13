@@ -8,7 +8,7 @@ import tempfile
 import threading
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any, List, Optional, Tuple, Union
+from typing import Any, Callable, List, Optional, Tuple, Union
 from uuid import uuid4
 
 from dotenv import load_dotenv
@@ -286,6 +286,7 @@ class NoteGenerator:
         media_mode: str = "auto",
         intent: str = "",
         video_settings: Optional[VideoSettings] = None,
+        video_fallback: Optional[Callable[[], VideoSettings]] = None,
     ) -> NoteResult | None:
         """
         主流程：按步骤依次下载、转写、GPT 总结、截图/链接处理、存库、返回 NoteResult。
@@ -450,7 +451,10 @@ class NoteGenerator:
                 )
 
             plan = choose()
+            if video_fallback and plan.selected == "quality":
+                settings = video_fallback()
             warnings = []
+            handoff_video = False
             try:
                 audio_meta = acquire(plan)
             except TaskCancelledError:
@@ -476,6 +480,8 @@ class NoteGenerator:
             if media_mode == "auto" and plan.selected != "quality" and not warnings:
                 revised = choose(audio_meta.title or "", audio_meta.duration)
                 if revised.selected == "quality":
+                    if video_fallback:
+                        settings = video_fallback()
                     try:
                         audio_meta = acquire(revised)
                         plan = revised
@@ -507,7 +513,16 @@ class NoteGenerator:
                         raise
                     except (OSError, RuntimeError, ValueError):
                         warnings.append("视频服务不可用")
-                if not self.visual_analysis.get("segments") and (material_only or settings.deployment == "grid"):
+                # A video-capable host can inspect the original directly. Preserve
+                # contact sheets only for callers explicitly requesting frames.
+                handoff_video = (
+                    material_only and not video_fallback and settings.deployment == "grid"
+                    and not (video_understanding or grid_size or screenshot)
+                )
+                if video_fallback and not self.visual_analysis.get("segments"):
+                    warnings.append("辅助模型未完成视频分析，画面经过未经核实。请检查辅助模型配置。")
+                elif (not handoff_video and not self.visual_analysis.get("segments")
+                      and (material_only or settings.deployment == "grid")):
                     if settings.deployment != "grid":
                         warnings.append("没有模型画面观察，回退到本地拼图")
                     try:
@@ -521,7 +536,7 @@ class NoteGenerator:
                     if not self.video_img_urls and not transcript.full_text:
                         raise RuntimeError("没有取得可用文字或画面")
             _check_cancel(cancel_event)
-            used = "grid" if self.video_img_urls else "text"
+            used = "agent_video" if handoff_video else "grid" if self.video_img_urls else "text"
             if self.visual_analysis.get("segments"):
                 used = "frames" if settings.gateway else "video"
             media_decision = {

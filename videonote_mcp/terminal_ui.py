@@ -1,15 +1,101 @@
 """Shared terminal prompts; imports stay lightweight for installer previews."""
 import os
+import shutil
 import sys
+import unicodedata
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 
-BACK_KEYS = {"interrupt": [{"key": "left"}, {"key": "c-c"}]}
-COLORS = {"title": "1;36", "section": "1;33", "label": "36", "value": "1;32",
+_dashboard = ContextVar("videonote_dashboard", default=None)
+
+
+class Navigate(Exception):
+    """Leave an unfinished edit and open another section."""
+
+
+def active_dashboard():
+    return _dashboard.get()
+
+
+def _console_log_allowed(_record):
+    # Keep the file handler active, including logs from the dashboard's I/O worker.
+    return active_dashboard() is None
+
+
+@contextmanager
+def interactive_ui(enabled=True):
+    """Keep shell output, dry runs and noninteractive commands independent of the TUI."""
+    # An install launched from client management shares the parent's screen.
+    if active_dashboard() is not None:
+        yield active_dashboard()
+        return
+    width, height = shutil.get_terminal_size()
+    view = None
+    if enabled and sys.stdin.isatty() and color_enabled():
+        try:
+            from videonote_mcp.dashboard import Dashboard, usable
+        except ImportError:
+            pass
+        else:
+            if usable(width, height):
+                view = Dashboard()
+    if view:
+        from app.utils.logger import console_handler
+
+        console_handler.addFilter(_console_log_allowed)
+    token = _dashboard.set(view)
+    try:
+        yield view
+    finally:
+        _dashboard.reset(token)
+        if view:
+            console_handler.removeFilter(_console_log_allowed)
+            view.output.close()
+
+
+def ui_print(*args, **kwargs):
+    """Make console feedback available on the next full-screen prompt."""
+    view = active_dashboard()
+    if view:
+        view.add(" ".join(map(str, args)))
+        return
+    print(*args, **kwargs)
+
+
+def run_with_status(label, work, *, detail="", cancel_event=None):
+    """Show blocking work in the wizard, retaining normal output for scripts."""
+    view = active_dashboard()
+    if view:
+        return view.run_with_status(label, work, detail=detail, cancel_event=cancel_event)
+    message(label, flush=True)
+    return work()
+
+
+@dataclass(frozen=True)
+class CheckResult:
+    headline: str
+    detail: str = ""
+
+
+def run_check(title, label, work, *, detail="", cancel_event=None) -> str:
+    """A standalone check owns its result until dismissed. Text menus print it once."""
+    view = active_dashboard()
+    if view:
+        view.run_with_status(label, work, detail=detail, cancel_event=cancel_event, check_title=title)
+        return ""
+    result = run_with_status(label, work)
+    return "：".join(filter(None, (result.headline, result.detail)))
+
+
+BACK_KEYS = {"interrupt": [{"key": "escape"}, {"key": "c-c"}]}
+COLORS = {"title": "1;36", "section": "1", "label": "36", "value": "1;32",
           "info": "36", "success": "1;32", "warning": "1;33", "error": "1;31",
           "muted": "2", "reset": "0"}
 PROMPT_THEME = {
-    "": "ansicyan", "questionmark": "ansimagenta bold", "answermark": "ansigreen bold",
-    "question": "ansimagenta bold", "answered_question": "ansicyan",
-    "answer": "ansigreen bold", "input": "ansigreen", "pointer": "bg:ansiyellow ansiblack bold",
+    "": "", "questionmark": "ansicyan bold", "answermark": "ansigreen bold",
+    "question": "bold", "answered_question": "ansibrightblack",
+    "answer": "ansicyan", "input": "", "pointer": "ansicyan bold",
     "checkbox": "ansigreen bold", "marker": "ansigreen bold", "instruction": "ansibrightblack",
     "long_instruction": "ansibrightblack", "separator": "ansibrightblack", "skipped": "ansibrightblack",
     "validator": "ansired", "fuzzy_prompt": "ansimagenta", "fuzzy_info": "ansicyan",
@@ -54,11 +140,43 @@ def paint(text, role="info", *, stream=None) -> str:
 
 def message(text, role="info", *, file=None, **kwargs) -> None:
     file = sys.stdout if file is None else file
-    print(paint(text, role, stream=file), file=file, **kwargs)
+    ui_print(paint(text, role, stream=file), file=file, **kwargs)
 
 
 def field(label, value, note="", *, role="value", indent="  ") -> None:
-    print(indent + paint(label + "：", "label") + paint(value, role) + paint(note, "muted"), file=sys.stdout)
+    view = active_dashboard()
+    if view:
+        view.facts.append((label, str(value) + note, role))
+        return
+    ui_print(indent + paint(label + "：", "label") + paint(value, role) + paint(note, "muted"), file=sys.stdout)
+
+
+def _width(char):
+    if unicodedata.combining(char):
+        return 0
+    return 2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
+
+
+def menu_item(label, value, detail="", *, hint=""):
+    """Keep labels readable on narrow terminals. Values and stored settings stay intact."""
+    if active_dashboard():
+        # The dashboard measures the actual card width on each resize.
+        return {"name": f"{label}  {detail}" if detail else label, "value": value, "hint": hint}
+    columns = shutil.get_terminal_size().columns - 7
+    width = sum(map(_width, label))
+    prefix = label + " " * max(2, 18 - width)
+    available = columns - sum(map(_width, prefix))
+    if not detail or available < 6:
+        return {"name": label, "value": value}
+    detail = "".join(c for c in str(detail) if c.isprintable())
+    if sum(map(_width, detail)) > available:
+        used = 0
+        for i, char in enumerate(detail):
+            used += _width(char)
+            if used >= available:
+                detail = detail[:i] + "…"
+                break
+    return {"name": prefix + detail, "value": value}
 
 
 def prompt_style():
@@ -74,27 +192,46 @@ class _ThemedPrompts:
     def __init__(self, inquirer):
         self.inquirer = inquirer
 
+    def confirm(self, *, message, default=False, **kwargs):
+        return self.select(message=message, choices=[
+            {"name": "是", "value": True}, {"name": "否", "value": False},
+        ], default=bool(default), **kwargs)
+
     def __getattr__(self, name):
         factory = getattr(self.inquirer, name)
 
         def themed(*args, **kwargs):
             kwargs.setdefault("style", prompt_style())
+            if name in ("select", "checkbox"):
+                kwargs.setdefault("pointer", "›")
+                kwargs.setdefault("qmark", "")
+                kwargs.setdefault("max_height", "70%")
+                kwargs.setdefault("cycle", False)
+                if name == "select":
+                    kwargs.setdefault("long_instruction", "↑↓ 移动    Enter 确认    Esc 返回")
+                else:
+                    kwargs.setdefault("instruction", "↑↓ 移动 · 空格勾选 · Enter 应用 · Esc 取消")
             return factory(*args, **kwargs)
 
         return themed
 
 
 def header(title: str, section: str = "", *, clear: bool = True) -> None:
+    view = active_dashboard()
+    if view:
+        view.header(title, section)
+        return
     if clear and color_enabled():
         print("\033[2J\033[H", end="", file=sys.stdout)
-    message(f"⚙  VideoNote {title}", "title")
-    message("   ↑↓ 选择 · 空格多选 · 回车确认 · ← 返回/取消 · Ctrl-C 取消", "muted")
+    heading = paint(f"VideoNote  {title}", "title")
     if section:
-        message(f"▶ {section}", "section")
-    print("", file=sys.stdout)
+        heading += paint("  /  ", "muted") + paint(section, "section")
+    print(heading + "\n", file=sys.stdout)
 
 
 def prompts():
+    if active_dashboard():
+        return active_dashboard()
     try:
         from InquirerPy import inquirer
     except ImportError:
@@ -106,13 +243,17 @@ def checkbox(message: str, choices: list[dict], *, inq=None) -> list:
     inq = inq or prompts()
     if inq:
         return inq.checkbox(message=message, choices=choices, keybindings=BACK_KEYS,
-                            instruction="↑↓ 移动 · 空格勾选 · 回车应用 · ← 取消",
+                            instruction="↑↓ 移动 · 空格勾选 · Enter 应用 · Esc 取消",
                             raise_keyboard_interrupt=True).execute()
+    return _plain_checkbox(message, choices)
+
+
+def _plain_checkbox(message, choices):
     for index, choice in enumerate(choices, 1):
         mark = "✓" if choice.get("enabled") else " "
-        print(paint(f"  {index}) [{mark}] {choice['name']}", "success" if choice.get("enabled") else "info"), file=sys.stdout)
+        print(paint(f"  {index}. [{mark}] {choice['name']}", "success" if choice.get("enabled") else "info"), file=sys.stdout)
     while True:
-        answer = input(message + "（逗号分隔；留空保留当前，0 清空，q 取消）: ").strip()
+        answer = input(message + "  ·  逗号分隔，回车保留，0 清空，q 取消 > ").strip()
         if answer.lower() == "q":
             raise KeyboardInterrupt
         if not answer:
@@ -133,16 +274,22 @@ def select(message: str, choices: list[dict], default=None, *, inq=None):
     if inq:
         return inq.select(message=message, choices=choices, default=default,
                           keybindings=BACK_KEYS, raise_keyboard_interrupt=True).execute()
+    return _plain_select(message, choices, default)
+
+
+def _plain_select(message, choices, default):
     for index, choice in enumerate(choices, 1):
-        print(paint(f"  {index}) {choice['name']}", "success" if choice["value"] == default else "info"), file=sys.stdout)
+        mark = "*" if choice["value"] == default else " "
+        print(f" {mark} {index}. {choice['name']}", file=sys.stdout)
     while True:
-        answer = input(message + "（序号；留空使用默认，q 取消）: ").strip()
-        if answer.lower() == "q":
+        answer = input(f"{message}  ·  0 返回 > ").strip()
+        if answer.lower() in ("0", "q"):
             raise KeyboardInterrupt
         if not answer and default is not None:
             return default
         if answer.isdigit() and 1 <= int(answer) <= len(choices):
             return choices[int(answer) - 1]["value"]
+        print("请输入列表中的序号。", file=sys.stdout)
 
 
 def confirm(message: str, default: bool = False, *, inq=None) -> bool:
@@ -150,5 +297,43 @@ def confirm(message: str, default: bool = False, *, inq=None) -> bool:
     if inq:
         return inq.confirm(message=message, default=default, keybindings=BACK_KEYS,
                            raise_keyboard_interrupt=True).execute()
-    answer = input(message + (" [Y/n]: " if default else " [y/N]: ")).strip().lower()
-    return default if not answer else answer in ("y", "yes")
+    return _plain_confirm(message, default)
+
+
+def _plain_confirm(message, default):
+    while True:
+        answer = input(message + (" [Y/n]: " if default else " [y/N]: ")).strip().lower()
+        if not answer:
+            return default
+        if answer in ("y", "yes", "n", "no"):
+            return answer in ("y", "yes")
+        if answer == "q":
+            raise KeyboardInterrupt
+        print("请输入 y 或 n。", file=sys.stdout)
+
+
+class _PlainPrompt:
+    def __init__(self, execute):
+        self.execute = execute
+
+
+class PlainPrompts:
+    """Use the same settings, validation and save paths with numeric input."""
+
+    def select(self, *, message, choices, default=None, **kwargs):
+        return _PlainPrompt(lambda: _plain_select(message, choices, default))
+
+    def checkbox(self, *, message, choices, **kwargs):
+        return _PlainPrompt(lambda: _plain_checkbox(message, choices))
+
+    def confirm(self, *, message, default=False, **kwargs):
+        return _PlainPrompt(lambda: _plain_confirm(message, default))
+
+    def text(self, *, message, default="", **kwargs):
+        suffix = f" [{default}]" if default else ""
+        return _PlainPrompt(lambda: input(f"{message}{suffix}: ").strip() or default)
+
+    def secret(self, *, message, **kwargs):
+        import getpass
+
+        return _PlainPrompt(lambda: getpass.getpass(message + ": "))
