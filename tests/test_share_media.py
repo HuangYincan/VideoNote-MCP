@@ -4,6 +4,7 @@ import json
 import threading
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
+from urllib.parse import urljoin
 
 import pytest
 
@@ -233,3 +234,45 @@ def test_xhs_mobile_page_accepts_app_schema(monkeypatch):
     note = xhs.XiaohongshuAuth(session=session, cookie_mgr=mgr).fetch_note(SHORT)
     assert "Mobile" in session.get.call_args.kwargs["headers"]["User-Agent"]
     assert note.raw["type"] == "normal" and not note.video_url
+
+
+@pytest.mark.parametrize(
+    "resolver,short,destination",
+    [
+        (
+            url_parser.resolve_bilibili_short_url,
+            "https://b23.tv/example",
+            "https://www.bilibili.com/video/BV1xx411c7mD",
+        ),
+        (url_parser.resolve_douyin_short_url, "https://v.douyin.com/example/", VIDEO),
+        (url_parser.resolve_xiaohongshu_short_url, SHORT, LONG),
+    ],
+)
+@pytest.mark.parametrize("failure", ["timeout", "no_redirect", "login"])
+def test_short_link_failure_does_not_poison_next_attempt(
+    monkeypatch, resolver, short, destination, failure
+):
+    import requests
+
+    resolver.cache_clear()
+    monkeypatch.setattr(url_parser, "assert_public_http_url", lambda _: None)
+    if failure == "timeout":
+        first = requests.Timeout("temporary outage")
+    elif failure == "login":
+        first = SimpleNamespace(url=urljoin(destination, "/login?next=" + destination))
+    else:
+        first = SimpleNamespace(url=short)
+    head = Mock(side_effect=[first, SimpleNamespace(url=destination)])
+    monkeypatch.setattr(url_parser, "public_head", head)
+    page = MagicMock(
+        url=first.url if failure == "login" else short, history=[], is_redirect=False
+    )
+    page.__enter__.return_value = page
+    monkeypatch.setattr(url_parser, "public_get", Mock(return_value=page))
+    try:
+        assert resolver(short) != destination
+        assert resolver(short) == destination
+        assert resolver(short) == destination
+        assert head.call_count == 2
+    finally:
+        resolver.cache_clear()

@@ -33,3 +33,7 @@ class ShareCache:
             self._items.move_to_end(key)
             while len(self._items) > self.limit:
                 self._items.popitem(last=False)
+
+    def clear(self):
+        with self._lock:
+            self._items.clear()
