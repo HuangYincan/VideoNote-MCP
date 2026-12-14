@@ -162,11 +162,13 @@ def menu_item(label, value, detail="", *, hint=""):
     if active_dashboard():
         # The dashboard measures the actual card width on each resize.
         return {"name": f"{label}  {detail}" if detail else label, "value": value, "hint": hint}
+    if not detail:
+        return {"name": label, "value": value}
     columns = shutil.get_terminal_size().columns - 7
     width = sum(map(_width, label))
     prefix = label + " " * max(2, 18 - width)
     available = columns - sum(map(_width, prefix))
-    if not detail or available < 6:
+    if available < 6:
         return {"name": label, "value": value}
     detail = "".join(c for c in str(detail) if c.isprintable())
     if sum(map(_width, detail)) > available:
@@ -177,6 +179,27 @@ def menu_item(label, value, detail="", *, hint=""):
                 detail = detail[:i] + "…"
                 break
     return {"name": prefix + detail, "value": value}
+
+
+def menu_action(label, value, detail="", *, hint="", warning=False):
+    """One compact button in the dashboard, an ordinary choice in text menus."""
+    if not active_dashboard():
+        return menu_item(label, value, detail, hint=hint)
+    return {
+        "name": label,
+        "value": value,
+        "secondary": True,
+        "detail": detail,
+        "hint": hint,
+        "warning": warning,
+    }
+
+
+def with_cancel(choices, label="返回"):
+    """Give a dashboard picker a clickable equivalent of Esc, never a saved value."""
+    if not active_dashboard():
+        return choices
+    return [*choices, {**menu_action(label, None), "command": "cancel"}]
 
 
 def prompt_style():

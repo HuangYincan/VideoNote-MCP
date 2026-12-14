@@ -17,12 +17,8 @@ class CookieConfigManager:
         # 默认落在 VIDEONOTE_CONFIG_DIR（由 videonote_mcp.config 设置），避免依赖 CWD
         if filepath is None:
             filepath = str(Path(os.environ.get("VIDEONOTE_CONFIG_DIR", "config")) / "downloader.json")
+        # read_json treats a missing file as empty. Create it only on the first save.
         self.path = Path(filepath)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        if not self.path.exists():
-            with self._lock:
-                if not self.path.exists():
-                    self._write({})
 
     def _read(self) -> Dict[str, Dict[str, str]]:
         return read_json(self.path)

@@ -41,7 +41,9 @@ uvx videonote@latest install
 
 按提示选择常用的 Agent 和转写方案，安装后重启 Agent 或重连 MCP，即可提供链接、本地音视频文件路径或已有字幕 / 文字稿，让对话助手整理笔记。默认流程无需 LLM API Key。
 
-运行 `videonote setup`，用方向键在卡片之间移动，按 Enter 进入或确认，Esc 返回，首页按 Esc 退出。也可以直接点击卡片。多选用空格勾选，表单用 ↑↓ 或 Tab 切换字段，←→ 移动光标。需要数字菜单时运行 `videonote setup --plain`。
+运行 `videonote setup` 打开设置。主区卡片显示当前配置，底部一排按钮提供测试、刷新、返回等操作。用方向键移动，按 Enter 确认，Esc 返回，首页按 Esc 退出。也可以直接点击卡片或按钮。
+
+从最后一排卡片按 ↓ 进入底栏，按 ↑ 回到刚才的卡片。长列表可按 End 直达底栏。多选用空格勾选，表单用 ↑↓ 或 Tab 切换字段，←→ 移动光标。需要数字菜单时运行 `videonote setup --plain`。
 
 打开 **Agent 管理**，每张卡片对应一个 Agent，显示 VideoNote 的接入状态。选择 Codex、Cursor 等卡片即可接入、停用、恢复或查看配置。只发现配置文件的 Agent 会单独标记。找不到常用的 Agent 时，可在底部手动添加或重新检测。
 

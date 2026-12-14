@@ -7,7 +7,7 @@ from pathlib import Path
 
 from videonote_mcp.json_config import strict_loads
 from videonote_mcp.mcp_clients import ConfigError, read_config
-from videonote_mcp.terminal_ui import field, message, select
+from videonote_mcp.terminal_ui import field, message, select, with_cancel
 
 ASR_ENV = ("TRANSCRIBER_TYPE", "WHISPER_MODEL_SIZE", "VIDEONOTE_TRANSCRIBER_DEVICE",
            "VIDEONOTE_ENABLE_PREPROCESS", "VIDEONOTE_DIARIZATION", "GROQ_TRANSCRIBER_MODEL",
@@ -267,5 +267,5 @@ def pick_profile(root, data, config, selected, env, home, interactive) -> Profil
     if not interactive:
         raise ConfigError("多套历史转写设置不一致；请先用 VIDEONOTE_CONFIG_DIR / VIDEONOTE_DATA_DIR 指定目录，"
                           "并用 TRANSCRIBER_TYPE / WHISPER_MODEL_SIZE 指定冲突的环境默认值")
-    index = select("沿用哪套现有配置？", choices, 0)
+    index = select("沿用哪套现有配置？", with_cancel(choices, "取消"), 0)
     return candidates[index]

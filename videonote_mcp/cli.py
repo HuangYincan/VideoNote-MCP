@@ -38,11 +38,13 @@ from videonote_mcp.terminal_ui import (
     active_dashboard,
     ansi,
     interactive_ui,
+    menu_action,
     menu_item,
     prompts,
     run_check,
     run_with_status,
     ui_print,
+    with_cancel,
 )
 
 # 提前初始化运行时环境（数据目录、DB、输出目录）——必须在 import provider_probe / app.*
@@ -379,7 +381,10 @@ def _wizard(inq) -> None:
         "about": ("关于与更新", _wizard_about, "查看版本、检查更新或打开使用手册。"),
         "exit": ("退出", None, "已保存的设置会保留，随时可重新打开。"),
     }
-    choices = [menu_item(label, key, hint=hint) for key, (label, _, hint) in sections.items()]
+    choices = [
+        (menu_action if key in ("about", "exit") else menu_item)(label, key, hint=hint)
+        for key, (label, _, hint) in sections.items()
+    ]
     view = active_dashboard()
     current = "agents"
     while True:
@@ -440,11 +445,11 @@ def _wizard_about(inq=None) -> None:
             if not source:
                 message("  默认 @latest 注册在 MCP 重启 / 重连后获取新版；旧固定注册需确认更新一次。", "muted")
             pick = _task_select(inq, "选择操作", [
-                {"name": "检查更新", "value": "check"},
-                {"name": "项目主页", "value": "repository"},
-                {"name": "发行说明", "value": "releases"},
-                {"name": "使用手册", "value": "manual"},
-                {"name": "返回", "value": "back"},
+                menu_item("检查更新", "check", "查看可用版本", hint="只查询版本，不会自动安装。"),
+                menu_action("项目主页", "repository", hint="在浏览器中打开 GitHub 项目。"),
+                menu_action("发行说明", "releases", hint="查看各版本的新功能与修复。"),
+                menu_item("使用手册", "manual", "安装与使用指南", hint="在浏览器中打开使用手册。"),
+                menu_action("返回", "back"),
             ], default=current)
             if pick == "back":
                 return
@@ -506,8 +511,8 @@ def _wizard_cookies(inq) -> None:
             ui_print(f"{_DIM}公开内容可先直接尝试。这里仅显示本地设置，未联网验证。{_RESET}", file=sys.stdout)
             choices = [menu_item(_cookie_platform_name(platform), platform, _cookie_status_text(mgr, platform))
                        for platform in _COOKIE_PLATFORMS]
-            choices += [menu_item("自定义平台", "custom"),
-                        menu_item("返回", "back")]
+            choices += [menu_action("自定义平台", "custom", hint="为其他平台手动填写名称和 Cookie。"),
+                        menu_action("返回", "back")]
             pick = inq.select(message="选择平台", choices=choices, default=current, keybindings=_KB).execute()
 
             if pick == "back":
@@ -523,6 +528,8 @@ def _wizard_cookies(inq) -> None:
                         if platform and cookie:
                             mgr.set(platform, cookie)
                             ui_print("✓ 已保存平台登录信息", file=sys.stdout)
+                        else:
+                            ui_print("未保存，请填写平台名称和 Cookie。", file=sys.stdout)
                     else:
                         platform = inq.text(message="平台名称", keybindings=_KB).execute().strip()
                         if platform:
@@ -572,8 +579,9 @@ def _wizard_cookie_platform(inq, platform: str) -> None:
                 choices.append({"name": "浏览器登录", "value": "browser"})
             choices.append({"name": "手动输入 Cookie", "value": "manual"})
             if mgr.get(platform) or mgr.get_browser(platform):
-                choices.append({"name": "清除登录", "value": "clear"})
-            choices.append({"name": "返回", "value": "back"})
+                choices.append(menu_action("清除登录", "clear", warning=True,
+                                           hint="仅清除此平台在 VideoNote 中保存的登录信息。"))
+            choices.append(menu_action("返回", "back"))
             pick = inq.select(message=f"管理 {label}", choices=choices, default=current, keybindings=_KB).execute()
             if pick == "back":
                 return
@@ -594,8 +602,8 @@ def _wizard_cookie_platform(inq, platform: str) -> None:
                 try:
                     browser = inq.select(
                         message="选择浏览器",
-                        choices=[{"name": name.capitalize(), "value": name} for name in _BROWSERS
-                                 if name != "safari" or sys.platform == "darwin"],
+                        choices=with_cancel([{"name": name.capitalize(), "value": name} for name in _BROWSERS
+                                             if name != "safari" or sys.platform == "darwin"]),
                         keybindings=_KB,
                     ).execute()
                 except KeyboardInterrupt:
@@ -626,8 +634,8 @@ def _wizard_llm(inq) -> None:
                 status = "已填密钥" if p["api_key"] else "未填密钥"
                 choices.append(menu_item(p["name"], ("open", p["id"]), f"{status} · {model}" if model else status))
             choices += [
-                {"name": "添加供应商", "value": ("add", None)},
-                {"name": "返回", "value": ("back", None)},
+                menu_action("添加供应商", ("add", None), hint="填写服务名称、API 地址和密钥。"),
+                menu_action("返回", ("back", None)),
             ]
             pick = inq.select(message="选择供应商", choices=choices, default=current, keybindings=_KB).execute()
             current = pick
@@ -671,7 +679,7 @@ def _wizard_llm_provider(inq, pid) -> None:
                 choices=[
                     {"name": "编辑连接", "value": "edit"},
                     {"name": "测试与选模", "value": "test"},
-                    {"name": "返回", "value": "back"},
+                    menu_action("返回", "back"),
                 ],
                 default=current, keybindings=_KB,
             ).execute()
@@ -754,9 +762,9 @@ def _pick_default_model(inq, pid, models) -> None:
         choices.append(menu_item(cur, cur, "当前"))
     choices += [menu_item(m, m) for m in unique]
     choices += [
-        {"name": "手动输入", "value": "__manual__"},
-        {"name": "清除默认", "value": "__clear__"},
-        {"name": "取消", "value": "__cancel__"},
+        menu_action("手动输入", "__manual__", hint="列表里找不到时，可直接填写模型 ID。"),
+        menu_action("清除默认", "__clear__", hint="清除这个供应商的默认模型，保留连接设置。", warning=True),
+        menu_action("取消", "__cancel__"),
     ]
     pick = inq.select(message=f"选择 {pid} 的默认模型", choices=choices, keybindings=_KB).execute()
     if pick == "__cancel__":
@@ -806,7 +814,7 @@ def _manage_asr_models(inq):
             ui_print("暂无已下载的模型。选择转写引擎后可下载。", file=sys.stdout)
             _press_any_key()
             return
-        choices.append(menu_item("返回", "back"))
+        choices.append(menu_action("返回", "back"))
         try:
             item = inq.select(message="查看或卸载模型", choices=choices, keybindings=_KB).execute()
             if item == "back":
@@ -852,12 +860,12 @@ def _wizard_transcriber(inq) -> None:
                     status += f" · {cfg['whisper_model_size']}"
             choices.append(menu_item(name, val, status, hint=_SPEECH_HINTS[val]))
         choices += [
-            menu_item("音频预处理", "preprocess", "开" if cfg.get("enable_preprocess") else "关",
-                      hint="转写前统一音频格式，长录音会分段处理。"),
-            menu_item("说话人分离", "diarization", "开" if cfg.get("diarization") else "关",
-                      hint="区分不同人的发言，适合会议和访谈。"),
-            menu_item("本地模型", "models", hint="查看或移除已下载的语音模型。"),
-            menu_item("返回", "back"),
+            menu_action("音频预处理", "preprocess", "开" if cfg.get("enable_preprocess") else "关",
+                        hint="转写前统一音频格式，长录音会分段处理。"),
+            menu_action("说话人分离", "diarization", "开" if cfg.get("diarization") else "关",
+                        hint="区分不同人的发言，适合会议和访谈。"),
+            menu_action("本地模型", "models", hint="查看或移除已下载的语音模型。"),
+            menu_action("返回", "back"),
         ]
         try:
             pick = inq.select(
@@ -919,7 +927,7 @@ def _wizard_transcriber(inq) -> None:
                 _show_header(f"选择 {pick} 模型尺寸")
                 ui_print("第一次可选 small。更大的模型需要更多内存和下载空间。", file=sys.stdout)
                 sizes = [{"name": s, "value": s} for s in _WHISPER_SIZES]
-                sizes.append({"name": "取消", "value": "back"})
+                sizes.append(menu_action("取消", "back"))
                 size = inq.select(message="模型尺寸", choices=sizes, default=cfg["whisper_model_size"], keybindings=_KB).execute()
                 if size == "back":
                     continue
@@ -1212,17 +1220,18 @@ def _edit_video_config(inq) -> bool:
 
     cfg = get_app_config()
 
-    def select(label, choices, default):
-        return inq.select(message=label, choices=[{"name": n, "value": v} for n, v in choices],
+    def select(label, choices, default, *, actions=()):
+        items = [{"name": n, "value": v} for n, v in choices]
+        return inq.select(message=label, choices=with_cancel([*items, *actions]),
                           default=default, keybindings=_KB).execute()
 
-    deployment = inq.select(message="选择辅助模型", choices=[
+    deployment = inq.select(message="选择辅助模型", choices=with_cancel([
         menu_item("仅用当前助手", "grid", "直接交付视频", hint="适合能直接分析视频的助手。只能看图时，请配置视频模型。"),
         menu_item("本地 WeMM", "native", "在电脑上分析", hint="需要下载模型并安装 wemm-native 运行程序。"),
         menu_item("通用 API", "remote", "兼容中转站", hint="已有服务商提供的地址和密钥？选这项。"),
         menu_item("Gemini", "gemini", "Google 视频接口", hint="用 Google 的密钥发送视频片段，可能收费。"),
         menu_item("本机服务", "local", "连接本地 HTTP 服务", hint="适合已在这台电脑上启动模型服务的用户。"),
-    ], default=cfg.get("video_deployment", "grid"), keybindings=_KB).execute()
+    ]), default=cfg.get("video_deployment", "grid"), keybindings=_KB).execute()
     values = {"video_deployment": deployment}
 
     if deployment == "native":
@@ -1285,9 +1294,9 @@ def _edit_video_config(inq) -> bool:
             options = run_with_status("正在读取模型列表…", gateway.models)
             if options:
                 current_model = cfg.get(prefix + "model") if same else None
-                model = select("选择模型",
-                               [(name,name) for name in options]+[("手动输入","")],
-                               current_model if current_model in options else options[0])
+                model = select("选择模型", [(name, name) for name in options],
+                               current_model if current_model in options else options[0],
+                               actions=[menu_action("手动输入", "")])
             else:
                 ui_print("未取得模型列表，请检查密钥或手动填写模型 ID。", file=sys.stdout)
         if not model:
@@ -1337,7 +1346,7 @@ def _positive_int(inq, label, current):
 
 
 def _choose_setting(inq, label, items, current):
-    return inq.select(message=label, choices=[{"name": name, "value": key} for key, name in items.items()],
+    return inq.select(message=label, choices=with_cancel([{"name": name, "value": key} for key, name in items.items()]),
                       default=current if current in items else None, keybindings=_KB).execute()
 
 
@@ -1375,8 +1384,8 @@ def _video_menu(inq):
             menu_item("抽帧间隔", "interval", f"{interval} 秒", hint="每隔几秒截一张图。间隔越短，截图越多。"),
         ]
         if (os.getenv("VIDEONOTE_VIDEO_DEPLOYMENT") or cfg.get("video_deployment", "grid")) != "grid":
-            choices.append(menu_item("测试辅助模型", "test"))
-        choices.append(menu_item("返回","back"))
+            choices.append(menu_action("测试辅助模型", "test", hint="用合成素材检查模型，远程服务可能收费。"))
+        choices.append(menu_action("返回", "back"))
         try:
             pick = inq.select(message="选择设置", choices=choices, default=current, keybindings=_KB).execute()
         except KeyboardInterrupt:
@@ -1392,11 +1401,11 @@ def _video_menu(inq):
                 continue
             if pick == "mode":
                 _show_header("视频理解 · 素材策略")
-                mode = inq.select(message="选择策略", choices=[
+                mode = inq.select(message="选择策略", choices=with_cancel([
                     menu_item("自动判断", "auto", "按问题选取素材", hint="日常使用选这项，需要时再看画面。"),
                     menu_item("速度优先", "speed", "只读取文字", hint="适合听讲座、整理访谈，会跳过画面。"),
                     menu_item("质量优先", "quality", "获取音视频", hint="适合看板书或操作演示，可能下载完整视频。"),
-                ], default=cfg.get("media_mode", "auto"), keybindings=_KB).execute()
+                ]), default=cfg.get("media_mode", "auto"), keybindings=_KB).execute()
                 update_app_config({"media_mode": mode, "video_understanding": False})
             elif pick == "device":
                 _show_header("视频理解 · 计算设备")
@@ -1459,9 +1468,9 @@ def _notes_menu(inq):
             menu_item("插入截图", "screenshot", "开" if screenshot else "关"),
             menu_item("评论与弹幕", "comments", f"开 · {limit} 条评论" if comments else "关"),
             menu_item("保存位置", "directory", path),
-            menu_item("自动导出", "export", _format_list_display(exports),
-                      hint="需要字幕文件时，可选 SRT 或 WebVTT。"),
-            menu_item("返回", "back"),
+            menu_action("自动导出", "export", _format_list_display(exports).upper(),
+                        hint="需要字幕文件时，可选 SRT 或 WebVTT。"),
+            menu_action("返回", "back"),
         ]
         try:
             pick = inq.select(message="选择设置", choices=choices, default=current, keybindings=_KB).execute()
@@ -1475,10 +1484,10 @@ def _notes_menu(inq):
                 _wizard_llm(inq)
                 continue
             if pick == "writer":
-                writer = inq.select(message="谁来写笔记", choices=[
+                writer = inq.select(message="谁来写笔记", choices=with_cancel([
                     menu_item("当前 Agent", "agent", "用正在对话的助手"),
                     menu_item("总结模型", "model", "使用另配的模型"),
-                ], default="agent" if direct else "model", keybindings=_KB).execute()
+                ]), default="agent" if direct else "model", keybindings=_KB).execute()
                 set_app_config("agent_direct", writer=="agent")
             elif pick == "style":
                 set_app_config("default_style", _choose_setting(inq, "笔记风格", _NOTE_STYLES, style))
@@ -1531,10 +1540,10 @@ def _wizard_data(inq) -> None:
             pick = inq.select(
                 message="选择操作",
                 choices=[
-                    {"name": "浏览任务", "value": "list"},
-                    {"name": "清理任务", "value": "cleanup-one"},
-                    {"name": "全部清理", "value": "cleanup-all"},
-                    {"name": "返回", "value": "back"},
+                    menu_item("浏览任务", "list", "查看进度和笔记", hint="选择一条任务查看原片、转写和导出文件。"),
+                    menu_item("清理任务", "cleanup-one", "选择单个任务", hint="可以只清理临时素材，保留最终笔记。"),
+                    menu_action("全部清理", "cleanup-all", warning=True, hint="影响所有任务，确认前请核对清理范围。"),
+                    menu_action("返回", "back"),
                 ],
                 default=current, keybindings=_KB,
             ).execute()
@@ -1582,8 +1591,8 @@ def _wizard_data_list(inq) -> None:
                 created = (task.get("created_at") or "")[:16].replace("T", " ")
                 choices.append({"name": f"[{status_label(state)}] {title}  · {created}  · {tid[:8]}", "value": tid})
             choices.extend([
-                {"name": "刷新", "value": "refresh"},
-                {"name": "返回", "value": "back"},
+                menu_action("刷新", "refresh", hint="重新读取任务列表和处理进度。"),
+                menu_action("返回", "back"),
             ])
             ui_print(f"{_DIM}共 {len(tasks)} 个任务 · 回车查看笔记、原始来源和素材{_RESET}", file=sys.stdout)
             pick = _task_select(inq, "选择任务", choices, default=current)
@@ -1636,10 +1645,10 @@ def _task_preview(inq, title: str, content: str) -> None:
             ui_print("\n".join(pages[index]), file=sys.stdout)
             choices = []
             if index + 1 < len(pages):
-                choices.append({"name": "下一页", "value": "next"})
+                choices.append(menu_action("下一页", "next"))
             if index:
-                choices.append({"name": "上一页", "value": "prev"})
-            choices.append({"name": "返回", "value": "back"})
+                choices.append(menu_action("上一页", "prev"))
+            choices.append(menu_action("返回", "back"))
             pick = _task_select(inq, "翻页", choices)
             if pick == "back":
                 return
@@ -1716,8 +1725,8 @@ def _wizard_task_detail(inq, task: dict) -> None:
                 choices.append({"name": "评论与弹幕", "value": "comments"})
             choices.extend([
                 {"name": "文件清单", "value": "files"},
-                {"name": "刷新", "value": "refresh"},
-                {"name": "返回", "value": "back"},
+                menu_action("刷新", "refresh", hint="重新读取当前任务的进度和文件。"),
+                menu_action("返回", "back"),
             ])
             pick = _task_select(inq, "查看内容", choices, default=current)
             current = pick
@@ -1790,7 +1799,7 @@ def _wizard_data_cleanup_one(inq) -> None:
         choices.append(
             {"name": f"{t['task_id'][:8]}  [{status[:8]}]  {title}", "value": t["task_id"]}
         )
-    choices.append({"name": "取消", "value": "back"})
+    choices.append(menu_action("取消", "back"))
     tid = inq.select(message="选择要清理的任务", choices=choices, keybindings=_KB).execute()
     if tid == "back":
         return
@@ -1914,7 +1923,7 @@ def _press_any_key() -> None:
     try:
         view = active_dashboard()
         if view:
-            view.select(message="操作结果", choices=[menu_item("返回", "back")]).execute()
+            view.select(message="操作结果", choices=[menu_action("返回", "back")]).execute()
             return
         input("（按回车返回）", )
     except (EOFError, KeyboardInterrupt, OSError):

@@ -33,10 +33,12 @@ from videonote_mcp.terminal_ui import (
     field,
     header,
     interactive_ui,
+    menu_action,
     menu_item,
     message,
     run_with_status,
     select,
+    with_cancel,
 )
 
 SIZES = ("tiny", "base", "small", "medium", "large-v3", "large-v3-turbo")
@@ -182,7 +184,8 @@ def choose_clients(available: list, *, inq=None, title="安装向导") -> list:
         keys = ["__manual__"]
     else:
         if undetected:
-            choices.append({"name": "手动选择", "value": "__manual__", "enabled": False})
+            manual = menu_action("手动选择", "__manual__", hint="保留已勾选的 Agent，继续添加未检测到的程序。")
+            choices.append({**manual, "enabled": False})
         message("勾选你平时使用的 Agent，可以多选。", "muted")
         keys = checkbox("选择 Agent", choices, inq=inq)
     if "__manual__" in keys:
@@ -253,9 +256,9 @@ def choose_asr(options, hardware, existing: dict, installation: dict, interactiv
             for key, supported in (("cpu", True), ("cuda", hardware.nvidia_present), ("mlx", hardware.mlx_supported)):
                 if supported and key != hardware.recommended:
                     choices.append(menu_item(labels[key], key))
-            choices.append(menu_item("稍后设置", "skip", hint="先用现成字幕，需要听写时再设置。"))
+            choices.append(menu_action("稍后设置", "skip", hint="先用现成字幕，需要听写时再设置。"))
             if has_existing:
-                choices.append(menu_item("查看详情", "details"))
+                choices.append(menu_action("查看详情", "details", hint="查看当前引擎、模型、设备和配置来源。"))
             while True:
                 header("安装向导", "2/3  语音转写")
                 if has_existing:
@@ -269,14 +272,17 @@ def choose_asr(options, hardware, existing: dict, installation: dict, interactiv
                     message("  CUDA 暂不可用，建议先使用 CPU。", "warning")
                 if options.model:
                     field("指定模型", options.model)
-                answer = select("选择转写方案", choices, choice)
+                answer = select("选择转写方案", with_cancel(choices, "取消"), choice)
                 if answer != "details":
                     choice = answer
                     break
                 header("安装向导", "当前配置")
                 _show_asr_profile(existing, installation, env, hardware, profile.config if profile else None)
                 field("硬件", hardware.detail)
-                select("查看完成", [menu_item("返回", "back")], "back")
+                try:
+                    select("查看完成", [menu_action("返回", "back")], "back")
+                except KeyboardInterrupt:
+                    continue
     elif choice == "keep" and getattr(options, "dry_run", False):
         _show_asr_profile(existing, installation, env, hardware, profile.config if profile else None)
     if choice not in ("auto", "cpu", "cuda", "mlx", "keep", "skip"):
@@ -305,7 +311,7 @@ def choose_asr(options, hardware, existing: dict, installation: dict, interactiv
         choices = [menu_item(value, value) for value in SIZES]
         if size not in SIZES:
             choices.insert(0, menu_item("现有模型", size, size))
-        size = select("选择模型", choices, size)
+        size = select("选择模型", with_cancel(choices, "取消"), size)
     if device not in (None, "cpu", "cuda"):
         raise ConfigError("现有计算设备无效；请通过 --asr 重新选择")
     return engine, size, device, choice == "skip"
@@ -349,7 +355,7 @@ def run(options) -> int:
     if not selected:
         message("未选择 Agent，未做更改。", "muted")
         if view and interactive:
-            select("安装向导", [menu_item("退出", "exit")], "exit")
+            select("安装向导", [menu_action("退出", "exit")], "exit")
         return 0 if options.dry_run or interactive else 1
     root = source_root()
     data_dir, config_dir = directories(root)
@@ -414,20 +420,20 @@ def run(options) -> int:
         return 0
     if not pending:
         if view and interactive:
-            select("没有可接入的 Agent", [menu_item("退出", "exit")], "exit")
+            select("没有可接入的 Agent", [menu_action("退出", "exit")], "exit")
         return 1 if failed else 0
     download = options.download
     ask_download = not skip_asr and download is None and interactive and engine in ("fast-whisper", "mlx-whisper")
     if view and interactive:
         if ask_download:
             message(f"如果缺少 {size} 模型，可从 Hugging Face 下载。")
-            actions = [menu_item("安装并下载", "download", hint="需要在本机把语音转成文字，选这项。"),
-                       menu_item("仅安装", "install", hint="跳过模型下载，以后可在「语音转写」补上。")]
+            actions = [menu_action("安装并下载", "download", hint="需要在本机把语音转成文字，选这项。"),
+                       menu_action("仅安装", "install", hint="跳过模型下载，以后可在「语音转写」补上。")]
         else:
-            actions = [menu_item("开始安装", "install")]
+            actions = [menu_action("开始安装", "install")]
             if download and not skip_asr:
                 message("将下载缺少的模型权重。")
-        action = select("确认安装计划", [*actions, menu_item("取消", "cancel")], actions[0]["value"])
+        action = select("确认安装计划", [*actions, menu_action("取消", "cancel")], actions[0]["value"])
         if action == "cancel":
             return 0
         if ask_download:
@@ -509,9 +515,9 @@ def run(options) -> int:
         if installation != profile:
             write_json_atomic(config_dir / "installation.json", profile)
     if interactive and view:
-        actions = [menu_item("完成", "done")]
+        actions = [menu_action("完成", "done")]
         if completed:
-            actions.append(menu_item("打开设置", "setup"))
+            actions.append(menu_action("打开设置", "setup"))
         try:
             open_settings = select(result_label, actions, "done") == "setup"
         except (KeyboardInterrupt, EOFError):
@@ -527,7 +533,7 @@ def run(options) -> int:
                                 stderr=subprocess.PIPE if view else None, check=False)
         if view and result.returncode:
             message("⚠ 设置启动失败。安装结果已保留，可重新运行 videonote setup。", "warning")
-            select("安装结果", [menu_item("完成", "done")], "done")
+            select("安装结果", [menu_action("完成", "done")], "done")
     return 1 if failed else 0
 
 
@@ -541,7 +547,7 @@ def main(argv=None) -> int:
             message(("✗ " if view else "") + str(exc), "error", file=sys.stderr)
             if view and interactive:
                 try:
-                    select("安装未完成", [menu_item("退出", "exit")], "exit")
+                    select("安装未完成", [menu_action("退出", "exit")], "exit")
                 except (EOFError, KeyboardInterrupt):
                     pass
             return 1

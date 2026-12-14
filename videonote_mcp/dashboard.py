@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 from prompt_toolkit import Application
 from prompt_toolkit.application import get_app, get_app_session
+from prompt_toolkit.filters import Condition
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.layout import (
     Float,
@@ -42,6 +43,7 @@ STYLE = Style.from_dict(
         "attention": "bg:#202e45 #ffcb83 bold",
         "value": "bg:#202e45 #b1c5e0",
         "secondary": "bg:#192439 #c3d4ec",
+        "caution": "bg:#322a30 #ffca9e",
         "active": "bg:#87e7d2 #0c2830 bold",
         "activevalue": "bg:#87e7d2 #174245",
         "foot": "bg:#192439 #c3d4ec",
@@ -52,6 +54,8 @@ STYLE = Style.from_dict(
     }
 )
 INSTALL_STEPS = ("选择 Agent", "语音转写", "安装计划")
+# The final four rows hold buttons, a gap, the focused item's hint and key help.
+ACTION_ROWS = 4
 CARD_SPLIT = re.compile(r"\s{2,}| — ")
 ESCAPES = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
@@ -158,8 +162,8 @@ class Dashboard:
     output: _ScreenOutput = field(default_factory=_ScreenOutput)
     feedback: str = ""
     activity: Activity | None = None
-    # Keep the selected Agent visible across a rescan or a trip to the toolbar.
-    toolbar_origin: dict[str, str] = field(default_factory=dict)
+    # A refresh can reorder cards. Restore the original value, not its old slot.
+    toolbar_origin: dict[tuple[str, str], object] = field(default_factory=dict)
 
     def run_with_status(
         self, label, work, *, detail="", cancel_event=None, check_title=""
@@ -230,25 +234,49 @@ class Screen:
     ):
         self.ui, self.kind, self.message = ui, kind, message
         self.home = kind == "select" and not ui.section and bool(ui.nav)
-        self.choices = list(choices)
+        # Stable grouping keeps the numeric/text menu order independent of the layout.
+        self.choices = sorted(choices, key=lambda item: bool(item.get("secondary")))
         self.fields = fields
-        self.checked = {i for i, c in enumerate(choices) if c.get("enabled")}
         if kind == "confirm":
             default = bool(default)
             self.choices = [
-                {"name": "是", "value": True},
-                {"name": "否", "value": False},
+                {"name": "是", "value": True, "secondary": True},
+                {"name": "否", "value": False, "secondary": True},
             ]
+        elif kind in ("checkbox", "form"):
+            self.choices.extend(
+                [
+                    {
+                        "name": "应用",
+                        "value": None,
+                        "secondary": True,
+                        "command": "apply",
+                    },
+                    {
+                        "name": "取消",
+                        "value": None,
+                        "secondary": True,
+                        "command": "cancel",
+                    },
+                ]
+            )
+        self.checked = {i for i, c in enumerate(self.choices) if c.get("enabled")}
         self.index = next(
-            (i for i, c in enumerate(self.choices) if c["value"] == default), 0
+            (
+                i
+                for i, c in enumerate(self.choices)
+                if c["value"] == default and not c.get("command")
+            ),
+            0,
         )
         self.primary = next(
             (i for i, c in enumerate(self.choices) if c.get("secondary")),
             len(self.choices),
         )
+        self.origin_key = (ui.section, message)
         self.last_card = min(self.index, max(0, self.primary - 1))
         if self.primary and self.index >= self.primary:
-            previous = ui.toolbar_origin.get(ui.section)
+            previous = ui.toolbar_origin.get(self.origin_key)
             self.last_card = next(
                 (
                     i
@@ -263,12 +291,24 @@ class Screen:
         self.scroll_step = 1
         self.page_size = 1
         self.entries = []
+        self.form_control = None
         self.label_width = (
             max((get_cwidth(label) for label, _, _ in fields), default=0) + 4
         )
 
     def _inline(self, pane):
         return self.label_width + 27 <= pane
+
+    def _entry_row(self, index, height):
+        # Leave room for field help and the action row on small terminals.
+        stride = 2 if 6 + 3 * len(self.fields) + 8 > height else 3
+        return 6 + index * stride
+
+    def _editing(self):
+        return bool(self.fields) and (
+            self.form_control is None
+            or get_app().layout.current_control != self.form_control
+        )
 
     def _click(self, action, index, event):
         if event.event_type == MouseEventType.MOUSE_UP:
@@ -279,10 +319,11 @@ class Screen:
                     self._accept(app)
                 elif index != self.ui.active:
                     app.exit(exception=Navigate(self.ui.nav[index]["value"]))
-            elif action == "apply":
-                self._accept(app)
             elif action == "dismiss":
                 app.exit(result=self.ui.activity.result)
+            elif action == "button":
+                self.index = index
+                self._accept(app, from_button=True)
             elif action == "card":
                 self.index = index
                 if self.kind == "checkbox":
@@ -293,7 +334,7 @@ class Screen:
             direction = -1 if event.event_type == MouseEventType.SCROLL_UP else 1
             if self.scrollable and action != "card":
                 self.scroll += direction * self.scroll_step
-            else:
+            elif self.kind not in ("progress", "form"):
                 self._navigate("up" if direction < 0 else "down")
 
     def _move(self, step):
@@ -303,7 +344,10 @@ class Screen:
         """Arrows follow the visible grid. Only Tab can cross a row horizontally."""
         row, col = divmod(self.index, self.columns)
         tools = len(self.choices) - self.primary
-        if key in ("c-i", "s-tab"):
+        if key == "end" and tools and self.index < self.primary:
+            self.last_card = self.index
+            self.index = self.primary
+        elif key in ("c-i", "s-tab"):
             self._move(1 if key == "c-i" else -1)
         elif tools and self.index >= self.primary:
             tool = self.index - self.primary
@@ -311,7 +355,7 @@ class Screen:
                 self._move(-1)
             elif key == "right" and tool + 1 < tools:
                 self._move(1)
-            elif key == "up":
+            elif key == "up" and self.primary:
                 self.index = self.last_card
         elif key == "left" and col:
             self._move(-1)
@@ -328,19 +372,27 @@ class Screen:
         if self.index < self.primary:
             self.last_card = self.index
 
-    def _accept(self, app):
+    def _accept(self, app, *, from_button=False):
+        choice = self.choices[self.index]
+        if choice.get("command") == "cancel" and (from_button or not self._editing()):
+            app.exit(exception=KeyboardInterrupt())
+            return
         if self.kind == "checkbox":
             result = [
-                c["value"] for i, c in enumerate(self.choices) if i in self.checked
+                c["value"]
+                for i, c in enumerate(self.choices[: self.primary])
+                if i in self.checked
             ]
+            if self.index >= self.primary and not choice.get("command"):
+                result.append(choice["value"])
         elif self.kind == "form":
             result = [entry.text for entry in self.entries]
         else:
-            result = self.choices[self.index]["value"]
+            result = choice["value"]
             if self.home:
                 self.ui.active = self.index
-            elif self.index >= self.primary and self.primary:
-                self.ui.toolbar_origin[self.ui.section] = self.choices[self.last_card][
+            if self.index >= self.primary and self.primary:
+                self.ui.toolbar_origin[self.origin_key] = self.choices[self.last_card][
                     "value"
                 ]
         app.exit(result=result)
@@ -378,17 +430,69 @@ class Screen:
             notes.extend([[("class:" + role, s)] for s in wrap(note, pane)])
         return notes
 
+    def _buttons(self, right, pane, height):
+        """Keep actions on one fixed row, independent of card pages and scrolling."""
+        dismiss = self.kind == "progress"
+        tools = [{"name": "返回"}] if dismiss else self.choices[self.primary :]
+        if not tools:
+            return
+        labels = [
+            f"{item['name']} · {item['detail']}" if item.get("detail") else item["name"]
+            for item in tools
+        ]
+        count = len(labels)
+        room = pane - (count - 1)
+        # Compact the separator first, keeping the on/off state visible at 66 columns.
+        if sum(map(get_cwidth, labels)) + 2 * count > room:
+            labels = [label.replace(" · ", " ") for label in labels]
+        widths = list(map(get_cwidth, labels))
+        row = right[height - ACTION_ROWS]
+        if count == 1:
+            room = min(pane, max(14, widths[0] + 4))
+            row.append(("", " " * (pane - room)))
+        # Share the row evenly unless a long label needs another button's spare cells.
+        reserved = sum(widths)
+        for i, pos in enumerate(
+            sorted(range(count), key=widths.__getitem__, reverse=True)
+        ):
+            reserved -= widths[pos]
+            equal = room // (count - i)
+            widths[pos] = max(equal, min(widths[pos] + 2, room - reserved))
+            room -= widths[pos]
+        for i, (tool, label, width) in enumerate(zip(tools, labels, widths)):
+            if i:
+                row.append(("", " "))
+            pos = self.primary + i
+            selected = dismiss or (pos == self.index and not self._editing())
+            role = (
+                "active"
+                if selected
+                else "caution"
+                if tool.get("warning")
+                else "secondary"
+            )
+            pad = " " * max(0, (width - get_cwidth(label)) // 2)
+            row.append(
+                (
+                    "class:" + role,
+                    fit(pad + label, width),
+                    partial(self._click, "dismiss" if dismiss else "button", pos),
+                )
+            )
+
     def _cards(self, right, line, items, begin, pane, height, title):
-        items, tools = items[: self.primary], items[self.primary :]
+        tools = self.primary < len(self.choices)
         cols = (
             3
-            if (pane >= 94 or (tools and pane >= 72)) and len(items) > 4
+            if (pane >= 94 or (tools and not self.home and pane >= 72))
+            and len(items) > 4
             else 2
             if (self.home or pane >= 44) and len(items) > 1
             else 1
         )
         self.columns = cols
-        remaining = max(1, height - begin - (4 if tools else 1 if self.home else 2))
+        bottom = height - (ACTION_ROWS if tools else 1 if self.home else 2)
+        remaining = max(1, bottom - begin)
         rows = (len(items) + cols - 1) // cols
         has_values = any(CARD_SPLIT.search(item["name"]) for item in items)
         stride = 5 if has_values else 4
@@ -401,8 +505,9 @@ class Screen:
         start = (self.last_card // self.page_size) * self.page_size
         if len(items) > self.page_size:
             line(1, "title", f"{title}    {self.last_card + 1} / {len(items)}")
-        cell = (pane + 2) // cols - 2
+        base, extra = divmod(pane - 2 * (cols - 1), cols)
         for pos, item in enumerate(items[start : start + self.page_size], start):
+            cell = base + (pos % cols < extra)
             label, *parts = CARD_SPLIT.split(item["name"], maxsplit=1)
             detail = parts[0].strip() if parts else ""
             if self.kind == "checkbox":
@@ -411,7 +516,7 @@ class Screen:
             handler = partial(self._click, "nav" if self.home else "card", pos)
             y = begin + (pos - start) // cols * stride
             for dy in range(card_height):
-                if y + dy >= height - 1:
+                if y + dy >= bottom:
                     continue
                 if (pos - start) % cols:
                     right[y + dy].append(("", "  "))
@@ -435,35 +540,97 @@ class Screen:
                         handler,
                     )
                 )
-        if tools:
-            # A separate, compact action row leaves the main grid to the Agents.
-            button = (pane + 1) // len(tools) - 1
-            if len(tools) == 1:
-                button = min(pane, 14)
-                right[height - 4].append(("", " " * (pane - button)))
-            for index, tool in enumerate(tools, self.primary):
-                if index > self.primary:
-                    right[height - 4].append(("", " "))
-                label = tool["name"]
-                pad = " " * max(0, (button - get_cwidth(label)) // 2)
-                role = "active" if index == self.index else "secondary"
-                right[height - 4].append(
-                    (
-                        "class:" + role,
-                        fit(pad + label, button),
-                        partial(self._click, "card", index),
-                    )
-                )
-        if not self.home and self.kind in ("select", "checkbox"):
+        if (
+            not self.home
+            and self.index < self.primary
+            and self.kind in ("select", "checkbox")
+        ):
             choice = self.choices[self.index]
             name = choice["name"]
+            cell = base + (self.index % cols < extra)
             if any(
-                get_cwidth(part) > cell - 3
+                get_cwidth(part) > cell - (7 if self.kind == "checkbox" else 3)
                 for part in CARD_SPLIT.split(name, maxsplit=1)
             ):
                 line(height - 2, "hint", "  ".join(name.split()))
             elif choice.get("hint"):
                 line(height - 2, "hint", choice["hint"])
+
+    def _body(self, line, right, pane, height):
+        """Reserve space for the action row and at least one row of cards."""
+        begin = 3
+        bottom = height - (ACTION_ROWS if self.primary < len(self.choices) else 2)
+        if self.primary:
+            bottom -= 4
+        notes = self._details(pane)
+        if self.kind == "form":
+            line(3, "hint", self.message if len(self.fields) > 1 else "编辑设置")
+            for i, (label, _, _) in enumerate(self.fields):
+                focused = (
+                    self.entries
+                    and self.entries[i].control == get_app().layout.current_control
+                )
+                y = self._entry_row(i, height)
+                if self._inline(pane):
+                    line(y, "active" if focused else "card", "  " + label)
+                    if self._entry_row(i + 1, height) - y == 3:
+                        line(y - 1, "value", "")
+                        line(y + 1, "value", "")
+                else:
+                    line(y - 1, "ok" if focused else "hint", label)
+            begin = self._entry_row(len(self.fields), height)
+        elif self.message not in (
+            self.ui.section,
+            self.ui.section.partition("  ")[2],
+            "选择设置",
+            "选择操作",
+            "转写设置",
+            "确认安装计划",
+        ):
+            confirm = self.kind == "confirm"
+            prompt = list(wrap(self.message, pane - 4 if confirm else pane))
+            needed = len(prompt) + (3 if confirm else 1)
+            if begin + needed + (2 if notes else 0) > bottom:
+                # A long model ID or path must not push buttons or cards off screen.
+                notes = [[("class:title", text)] for text in prompt] + notes
+            else:
+                if confirm:
+                    begin = max(
+                        begin, min(height // 3, bottom - needed - len(notes) - 1)
+                    )
+                    line(begin, "value", "")
+                    begin += 1
+                for text in prompt:
+                    line(
+                        begin,
+                        "card" if confirm else "title",
+                        "  " + text if confirm else text,
+                    )
+                    begin += 1
+                if confirm:
+                    line(begin, "value", "")
+                    begin += 1
+                begin += 1
+        if not notes:
+            self.scrollable = False
+            self.scroll = 0
+            return begin
+        keep = max(1, bottom - begin)
+        self.scrollable = len(notes) > keep
+        if self.scrollable:
+            keep = max(1, keep - 1)
+        self.scroll_step = min(3, keep)
+        self.scroll = min(max(0, self.scroll), max(0, len(notes) - keep))
+        end = min(len(notes), self.scroll + keep)
+        for row in notes[self.scroll : end]:
+            right[begin] = [
+                (style, text, partial(self._click, "notes", 0)) for style, text in row
+            ]
+            begin += 1
+        if self.scrollable:
+            line(begin, "warn", f"PgUp / PgDn   {self.scroll + 1}–{end} / {len(notes)}")
+            begin += 1
+        return begin + 1
 
     def render(self, width, height):
         ui = self.ui
@@ -531,73 +698,35 @@ class Screen:
             # Navigation owns the order and targets. Missing status text must never hide an entry.
             items = [
                 {"name": f"{choice['name']}  {ui.summary.get(choice['value'], '')}"}
-                for choice in self.choices
+                for choice in self.choices[: self.primary]
             ]
             begin = 5
         else:
             line(1, "title", ui.section or title)
-            items = self.choices
-            begin = 3
-            if self.kind == "form":
-                line(3, "hint", self.message if len(self.fields) > 1 else "编辑设置")
-                for i, (label, _, _) in enumerate(self.fields):
-                    focused = (
-                        self.entries
-                        and self.entries[i].control == get_app().layout.current_control
-                    )
-                    y = 5 + i * 3
-                    if self._inline(pane):
-                        line(y, "value", "")
-                        line(y + 1, "active" if focused else "card", "  " + label)
-                        line(y + 2, "value", "")
-                    else:
-                        line(y, "ok" if focused else "hint", label)
-                begin = 6 + 3 * len(self.fields)
-                items = []
-            else:
-                if self.message not in (
-                    ui.section,
-                    "选择设置",
-                    "选择操作",
-                    "转写设置",
-                    "确认安装计划",
-                ):
-                    for text in wrap(self.message, pane):
-                        line(begin, "title", text)
-                        begin += 1
-                    begin += 1
-            notes = self._details(pane)
-            if notes:
-                reserve = 6 if items else 1
-                if self.primary < len(items):
-                    reserve = 8
-                keep = max(1, height - begin - reserve)
-                self.scrollable = len(notes) > keep
-                if self.scrollable:
-                    keep = max(1, keep - 1)
-                self.scroll_step = min(3, keep)
-                self.scroll = min(max(0, self.scroll), max(0, len(notes) - keep))
-                end = min(len(notes), self.scroll + keep)
-                for row in notes[self.scroll : end]:
-                    if begin >= height - 1:
-                        break
-                    right[begin] = [
-                        (style, text, partial(self._click, "notes", 0))
-                        for style, text in row
-                    ]
-                    begin += 1
-                if self.scrollable:
-                    line(
-                        begin,
-                        "warn",
-                        f"PgUp / PgDn   {self.scroll + 1}–{end} / {len(notes)}",
-                    )
-                    begin += 1
-                begin += 1
+            items = self.choices[: self.primary]
+            begin = self._body(line, right, pane, height)
 
         if items:
             self._cards(right, line, items, begin, pane, height, ui.section or title)
 
+        if self.kind != "progress" or ui.activity.result:
+            self._buttons(right, pane, height)
+        if (
+            self.index >= self.primary
+            and self.choices
+            and not self.home
+            and not self._editing()
+        ):
+            hint = self.choices[self.index].get("hint")
+            if hint:
+                line(height - 2, "hint", hint)
+
+        cancel = (
+            install
+            or self.kind in ("form", "checkbox", "confirm")
+            or (self.choices and self.choices[-1]["name"] == "取消")
+        )
+        escape = "退出" if self.home else "取消" if cancel else "返回"
         if self.kind == "progress":
             event = ui.activity.cancel_event
             if ui.activity.result:
@@ -612,6 +741,13 @@ class Screen:
                 keys = "正在取消，请稍候…"
             else:
                 keys = "Esc 取消" + (f"   {status}" if status else "")
+        elif self.index >= self.primary and not self._editing():
+            keys = "←→ 选择   " if len(self.choices) - self.primary > 1 else ""
+            if self.fields:
+                keys += "↑ 回输入框   "
+            elif self.primary and pane >= 44:
+                keys += "↑ 回卡片   "
+            keys += f"Enter 确认   Esc {escape}"
         elif self.kind == "form":
             keys = (
                 "↑↓ 切换字段   ←→ 移动光标   Enter 提交   Esc 取消"
@@ -625,22 +761,17 @@ class Screen:
         elif self.home:
             keys = "方向键移动   Enter 进入   Esc 退出"
         else:
-            keys = "方向键移动   Enter 确认   Esc " + (
-                "取消" if install or self.kind == "confirm" else "返回"
-            )
+            keys = f"方向键移动   Enter 确认   Esc {escape}"
+        if (
+            self.index < self.primary < len(self.choices)
+            and self.page_size < self.primary
+        ):
+            keys += "   End 底栏"
+            if self.kind == "checkbox" and get_cwidth(keys) + 2 > pane:
+                keys = "↑↓←→ 空格勾选 Enter 应用 Esc 取消 End 底栏"
         if get_cwidth(keys) + 2 > pane:
-            keys = keys.replace("方向键移动", "↑↓←→").replace("  ", " ")
+            keys = " ".join(keys.replace("方向键移动", "↑↓←→").split())
         line(height - 1, "foot", "  " + keys)
-        if self.kind == "progress" and ui.activity.result:
-            right[-1] = [
-                ("class:foot", fit("  " + keys, pane - 10)),
-                ("class:active", "   返回   ", partial(self._click, "dismiss", 0)),
-            ]
-        if self.kind in ("form", "checkbox") and get_cwidth(keys) + 12 <= pane:
-            right[-1] = [
-                ("class:foot", fit("  " + keys, pane - 10)),
-                ("class:active", "   应用   ", partial(self._click, "apply", 0)),
-            ]
         fragments = []
         for y, row in enumerate(right):
             if y:
@@ -674,7 +805,7 @@ class Screen:
             line(y + 2, "value", f"     用时 {timer}")
             line(y + 3, "value", "")
             lines = list(wrap(result.detail, pane))
-            keep = height - y - 7
+            keep = height - y - 9
             self.scrollable = len(lines) > keep
             self.scroll = min(max(0, self.scroll), max(0, len(lines) - keep))
             for i, detail in enumerate(lines[self.scroll : self.scroll + keep], y + 5):
@@ -801,9 +932,9 @@ class Screen:
             size = get_app().output.get_size()
             return self.render(size.columns, size.rows)
 
-        content = FormattedTextControl(
-            draw, focusable=not self.fields, show_cursor=False
-        )
+        content = FormattedTextControl(draw, focusable=True, show_cursor=False)
+        if self.fields:
+            self.form_control = content
         body = Window(content, wrap_lines=False, always_hide_cursor=True)
         floats = []
 
@@ -815,7 +946,11 @@ class Screen:
                 inline = self._inline(width - rail - 4)
                 box.left = rail + 2 + (self.label_width if inline else 0)
                 box.right = 3 if inline else 2
-                box.top = 6 + i * 3 if usable(width, size.rows) else size.rows
+                box.top = (
+                    self._entry_row(i, size.rows)
+                    if usable(width, size.rows)
+                    else size.rows
+                )
 
         for i, (_, default, secret) in enumerate(self.fields):
             entry = TextArea(
@@ -852,6 +987,8 @@ class Screen:
             sign = 1 if event.key_sequence[0].key == "pageup" else -1
             if self.scrollable:
                 self.scroll -= sign * self.scroll_step
+            elif not self.primary:
+                return
             elif self.primary < len(self.choices):
                 self.index = min(self.last_card, self.primary - 1)
                 self._move(-sign * self.page_size)
@@ -860,22 +997,37 @@ class Screen:
                 self._move(-sign * self.page_size)
 
         if self.fields:
+            on_buttons = Condition(lambda: get_app().layout.current_control == content)
 
             @kb.add("tab")
             @kb.add("down")
             def next_field(event):
-                event.app.layout.focus_next()
+                if on_buttons():
+                    if event.key_sequence[0].key == "c-i":
+                        self._move(1)
+                else:
+                    event.app.layout.focus_next()
+                    self.index = 0
 
             @kb.add("s-tab")
             @kb.add("up")
             def prev_field(event):
-                event.app.layout.focus_previous()
+                if on_buttons() and self.index and event.key_sequence[0].key == "s-tab":
+                    self._move(-1)
+                elif event.app.layout.current_control != self.entries[0].control:
+                    event.app.layout.focus_previous()
+
+            @kb.add("left", filter=on_buttons)
+            @kb.add("right", filter=on_buttons)
+            def move_button(event):
+                self._navigate(event.key_sequence[0].key)
         else:
 
             @kb.add("up")
             @kb.add("down")
             @kb.add("left")
             @kb.add("right")
+            @kb.add("end")
             @kb.add("tab")
             @kb.add("s-tab")
             def move(event):
@@ -885,7 +1037,8 @@ class Screen:
 
                 @kb.add(" ")
                 def toggle(event):
-                    self.checked.symmetric_difference_update({self.index})
+                    if self.index < self.primary:
+                        self.checked.symmetric_difference_update({self.index})
 
             if self.kind == "confirm":
 

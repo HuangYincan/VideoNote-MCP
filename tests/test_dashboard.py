@@ -74,9 +74,7 @@ def test_overview_layout_and_resize(width, height, cols):
     assert render(screen, width, height) == lines
 
 
-def test_every_setup_entry_has_one_matching_clickable_card(
-    terminal, monkeypatch, tmp_path
-):
+def test_setup_has_six_cards_and_two_clickable_actions(terminal, monkeypatch, tmp_path):
     config = tmp_path / "config"
     config.mkdir()
     path = config / "downloader.json"
@@ -97,21 +95,24 @@ def test_every_setup_entry_has_one_matching_clickable_card(
             rows
         )
         assert "secret" not in "".join(rows)
+        assert screen.primary == 6
+        assert [item["value"] for item in screen.choices[6:]] == ["about", "exit"]
+        assert "关于与更新" in rows[-4] and "退出" in rows[-4]
         for index, choice in enumerate(screen.choices):
             screen.index = index
-            cards = [
+            targets = [
                 f
                 for f in screen.render(72, 20)
-                if f[0] in ("class:active", "class:card")
+                if f[0] in ("class:active", "class:card", "class:secondary")
             ]
-            assert [f[1].strip() for f in cards] == [
+            assert [f[1].strip() for f in targets] == [
                 item["name"] for item in screen.choices
             ]
-            assert [f[1].strip() for f in cards if f[0] == "class:active"] == [
+            assert [f[1].strip() for f in targets if f[0] == "class:active"] == [
                 choice["name"]
             ]
-            screen.index = (index + 1) % len(cards)
-            cards[index][2](SimpleNamespace(event_type=MouseEventType.MOUSE_UP))
+            screen.index = (index + 1) % len(targets)
+            targets[index][2](SimpleNamespace(event_type=MouseEventType.MOUSE_UP))
             app.exit.assert_called_with(result=choice["value"])
         return "exit"
 
@@ -291,7 +292,8 @@ def test_install_plan_can_cancel_without_runtime_or_registration(
 
     def cancel(screen):
         rows = render(screen, 80, 24)
-        assert "安装计划" in rows[1] and "开始安装" in "".join(rows)
+        assert "安装计划" in rows[1] and screen.primary == 0
+        assert rows[-4].split() == ["开始安装", "取消"]
         return "cancel"
 
     monkeypatch.setattr(Screen, "run", cancel)
@@ -719,7 +721,9 @@ def test_escape_in_nested_form_and_submenus_keeps_parent(terminal, monkeypatch):
 
 
 @pytest.mark.parametrize("failure", [True, False])
-def test_youtube_browser_check_waits_for_acknowledgement(terminal, monkeypatch, failure):
+def test_youtube_browser_check_waits_for_acknowledgement(
+    terminal, monkeypatch, failure
+):
     pipe, output = terminal
     visited = drive_screens(monkeypatch, pipe, [ENTER, ENTER, ESC])
     completed = dismiss_checks(monkeypatch, pipe, [ESC if failure else ENTER])
@@ -1010,7 +1014,7 @@ def test_toolbar_rescan_remembers_agent_and_page_keys_stay_on_cards(
 
 
 @pytest.mark.parametrize("detected", [True, False])
-def test_agent_detail_explains_removal_and_has_compact_back(
+def test_agent_detail_explains_removal_and_groups_secondary_actions(
     terminal, monkeypatch, tmp_path, detected
 ):
     from videonote_mcp import client_management
@@ -1025,12 +1029,17 @@ def test_agent_detail_explains_removal_and_has_compact_back(
     client.path.write_text('[mcp_servers.videonote]\ncommand="videonote"\n')
 
     def choose(screen):
-        assert screen.primary == 4 and screen.choices[-1]["value"] == "back"
+        assert screen.primary == 2
+        assert [item["value"] for item in screen.choices[2:]] == [
+            "details",
+            "remove",
+            "back",
+        ]
         for width, height in [(54, 18), (66, 18), (80, 24), (108, 26), (128, 32)]:
             for index in range(5):
                 screen.index = index
                 rows = render(screen, width, height)
-                assert rows[-4].strip() == "返回"
+                assert rows[-4].split() == ["配置详情", "移除接入", "返回"]
                 assert "Esc" in rows[-1]
                 if index == 1:
                     assert "保留设置，可恢复" in "".join(rows)
@@ -1041,3 +1050,293 @@ def test_agent_detail_explains_removal_and_has_compact_back(
     monkeypatch.setattr(Screen, "run", choose)
     with terminal_ui.interactive_ui() as view:
         client_management._agent_detail(client, tmp_path / "config", view)
+
+
+@pytest.mark.parametrize(
+    "width,height", [(54, 18), (66, 18), (72, 20), (80, 24), (100, 28), (128, 32)]
+)
+def test_setup_pages_share_one_fixed_action_row(terminal, monkeypatch, width, height):
+    """Inspect menus built by the CLI, including pages with conditional actions."""
+    app = Mock()
+    monkeypatch.setattr("videonote_mcp.dashboard.get_app", lambda: app)
+    monkeypatch.setattr(
+        cli, "resolve_default_export_formats", lambda: ["srt", "vtt", "json"]
+    )
+    monkeypatch.setattr(cli.ProviderService, "get_all_providers_safe", lambda: [])
+    monkeypatch.setattr(cli, "get_app_config", lambda: {})
+    monkeypatch.setattr(
+        cli,
+        "TranscriberConfigManager",
+        lambda: SimpleNamespace(
+            get_config=lambda: {
+                "transcriber_type": "fast-whisper",
+                "whisper_model_size": "small",
+                "enable_preprocess": True,
+                "diarization": False,
+            }
+        ),
+    )
+
+    def inspect(screen):
+        assert screen.primary == count
+        assert [c["name"] for c in screen.choices[count:]] == actions
+        for index, item in enumerate(screen.choices):
+            screen.index = index
+            rows = render(screen, width, height)
+            assert all(label in rows[-4] for label in actions) and "…" not in rows[-4]
+            assert "Esc" in rows[-1] and "…" not in rows[-1]
+            if "音频预处理" in actions:
+                assert "开" in rows[-4] and "关" in rows[-4]
+            if "自动导出" in actions:
+                assert "SRT,VTT,JSON" in rows[-4]
+            active = [f for f in screen.render(width, height) if f[0] == "class:active"]
+            assert len(active) == 1
+            if index >= count:
+                assert item["name"] in active[0][1]
+                active[0][2](SimpleNamespace(event_type=MouseEventType.MOUSE_UP))
+                app.exit.assert_called_with(result=item["value"])
+            else:
+                assert item["name"].split("  ")[0] in active[0][1]
+        return screen.choices[-1]["value"]
+
+    monkeypatch.setattr(Screen, "run", inspect)
+    with terminal_ui.interactive_ui() as view:
+        for menu, count, actions in [
+            (cli._wizard_cookies, 6, ["自定义平台", "返回"]),
+            (
+                cli._wizard_transcriber,
+                6,
+                ["音频预处理", "说话人分离", "本地模型", "返回"],
+            ),
+            (cli._video_menu, 4, ["返回"]),
+            (cli._notes_menu, 6, ["自动导出", "返回"]),
+            (cli._wizard_data, 2, ["全部清理", "返回"]),
+            (cli._wizard_about, 2, ["项目主页", "发行说明", "返回"]),
+            (cli._wizard_llm, 0, ["添加供应商", "返回"]),
+        ]:
+            menu(view)
+        monkeypatch.setattr(
+            cli,
+            "get_app_config",
+            lambda: {
+                "video_deployment": "local",
+                "video_local_base_url": "http://localhost:8000/v1",
+                "video_local_model": "demo",
+            },
+        )
+        count, actions = 4, ["测试辅助模型", "返回"]
+        cli._video_menu(view)
+        count, actions = 30, ["手动输入", "清除默认", "取消"]
+        cli._pick_default_model(view, "demo", [f"model-{i}" for i in range(35)])
+
+
+def test_form_buttons_edit_submit_and_cancel(terminal):
+    pipe, output = terminal
+    fields = [("API 地址", "", False), ("API Key", "", True), ("模型 ID", "", False)]
+    with terminal_ui.interactive_ui() as view:
+        view.header("配置向导", "视频理解 · 通用 API")
+        for note in [
+            "从服务商后台复制地址和密钥。",
+            "留空可读取列表。",
+            "同一地址可沿用密钥。",
+        ]:
+            view.add(note)
+        screen = Screen(view, "form", message="连接设置", fields=fields)
+        for width, height in [(54, 18), (66, 18), (80, 24), (108, 26)]:
+            rows = render(screen, width, height)
+            for index, (label, _, _) in enumerate(fields):
+                assert label in rows[screen._entry_row(index, height)]
+            assert rows[-4].split() == ["应用", "取消"]
+            assert "Esc" in rows[-1]
+        pipe.send_text(
+            "host"
+            + DOWN
+            + "private-value"
+            + DOWN
+            + "ac"
+            + LEFT
+            + "b"
+            + DOWN
+            + RIGHT
+            + UP
+            + RIGHT
+            + "!"
+            + DOWN
+            + ENTER
+        )
+        assert screen.run() == ["host", "private-value", "abc!"]
+        pipe.send_text("discard" + DOWN + DOWN + DOWN + RIGHT + ENTER)
+        with pytest.raises(KeyboardInterrupt):
+            view.form("连接设置", fields)
+        pipe.send_text("keep" + DOWN + RIGHT + LEFT + ENTER)
+        assert view.text("名称").execute() == "keep"
+    assert "private-value" not in "".join(output.text)
+    assert output.transitions == ["enter", "leave"]
+
+
+def test_install_multiselect_has_manual_apply_and_cancel(
+    terminal, tmp_path, monkeypatch
+):
+    pipe, output = terminal
+    agents = [
+        Client("codex", tmp_path / "codex", detected=True),
+        Client("cursor", tmp_path / "cursor"),
+    ]
+    visited = drive_screens(
+        monkeypatch,
+        pipe,
+        [
+            " " + DOWN + ENTER,
+            " " + DOWN + ENTER,
+            " " + DOWN + RIGHT + ENTER,
+            " " + DOWN + RIGHT + RIGHT + ENTER,
+        ],
+    )
+    with terminal_ui.interactive_ui():
+        assert installer.choose_clients(agents) == agents
+        assert installer.choose_clients(agents) == agents[:1]
+        with pytest.raises(KeyboardInterrupt):
+            installer.choose_clients(agents)
+    assert all(name in visited[0][2] for name in ("手动选择", "应用", "取消"))
+    assert "手动选择" not in visited[1][2]
+    assert output.transitions == ["enter", "leave"]
+
+
+def test_action_only_menus_keep_safe_default_and_ignore_paging(terminal):
+    pipe, _ = terminal
+    with terminal_ui.interactive_ui() as view:
+        view.header("配置向导", "任务管理")
+        keys = "\x1b[5~\x1b[6~" + UP + DOWN
+        pipe.send_text(keys + ENTER)
+        assert view.confirm(message="确认清理？", default=False).execute() is False
+        pipe.send_text(keys + ENTER)
+        with pytest.raises(KeyboardInterrupt):
+            view.select(
+                message="尚无可选项", choices=terminal_ui.with_cancel([])
+            ).execute()
+
+
+def test_cancel_picker_and_checkbox_leave_config_untouched(terminal, monkeypatch):
+    from prompt_toolkit.data_structures import Size
+
+    pipe, output = terminal
+    monkeypatch.setattr(output, "get_size", lambda: Size(rows=28, columns=100))
+    visited = drive_screens(
+        monkeypatch,
+        pipe,
+        [
+            RIGHT + ENTER,
+            DOWN + DOWN + ENTER,
+            "\x03",
+            DOWN + DOWN + ENTER,
+            " " + DOWN + DOWN + RIGHT + ENTER,
+            "\x03",
+        ],
+    )
+    with terminal_ui.interactive_ui() as view:
+        cli._video_menu(view)
+        cli._notes_menu(view)
+    assert visited[1][0] == "选择策略" and "自动导出" in visited[4][0]
+    assert "已取消，设置未更改" in visited[2][2]
+    assert "已取消，设置未更改" in visited[5][2]
+    assert not cli.get_app_config()
+    assert output.transitions == ["enter", "leave"]
+
+
+def test_large_picker_jump_to_actions_and_restore_original_page(terminal, monkeypatch):
+    from prompt_toolkit.data_structures import Size
+
+    pipe, output = terminal
+    monkeypatch.setattr(output, "get_size", lambda: Size(rows=18, columns=66))
+    with terminal_ui.interactive_ui() as view:
+        view.header("配置向导", "总结模型")
+        cards = [terminal_ui.menu_item(f"model-{i}", i) for i in range(100)]
+        choices = terminal_ui.with_cancel(
+            [*cards, terminal_ui.menu_action("手动输入", "manual")]
+        )
+        screen = Screen(view, "select", message="选择模型", choices=choices, default=45)
+        rows = render(screen, 66, 18)
+        assert "End 底栏" in rows[-1] and "model-45" in "".join(rows)
+        pipe.send_text("\x1b[F" + RIGHT + UP + ENTER)
+        assert screen.run() == 45
+        pipe.send_text("\x1b[F" + ENTER)
+        assert (
+            view.select(message="选择模型", choices=choices, default=45).execute()
+            == "manual"
+        )
+        multi = Screen(view, "checkbox", message="多选", choices=cards)
+        assert "End 底栏" in render(multi, 66, 18)[-1]
+        pipe.send_text(" " + "\x1b[F" + ENTER)
+        assert multi.run() == [0]
+
+
+def test_long_prompt_never_covers_actions_or_focused_card(terminal):
+    with terminal_ui.interactive_ui() as view:
+        view.header("配置向导", "总结模型")
+        long_title = "默认模型 · " + "long-model-name/" * 40 + "结束"
+        screen = Screen(
+            view,
+            "select",
+            message=long_title,
+            choices=terminal_ui.with_cancel(
+                [
+                    terminal_ui.menu_item("编辑连接", "edit"),
+                    terminal_ui.menu_item("测试与选模", "test"),
+                ]
+            ),
+        )
+        rows = render(screen, 66, 18)
+        assert screen.scrollable and "PgDn" in "".join(rows)
+        screen.scroll = 100
+        rows = render(screen, 66, 18)
+        assert "结束" in "".join(rows) and "编辑连接" in "".join(rows)
+        assert rows[-4].strip() == "返回"
+        render(screen, 150, 38)
+        assert not screen.scrollable and screen.scroll == 0
+        confirm = Screen(view, "confirm", message=long_title, default=False)
+        assert render(confirm, 66, 18)[-4].split() == ["是", "否"]
+
+
+def test_form_and_picker_cancel_buttons_never_submit_edits(terminal, monkeypatch):
+    app = Mock()
+    monkeypatch.setattr("videonote_mcp.dashboard.get_app", lambda: app)
+    with terminal_ui.interactive_ui() as view:
+        view.header("配置向导", "视频理解")
+        item = terminal_ui.menu_item("自动选择", "auto")
+        for screen in [
+            Screen(view, "form", message="连接设置", fields=[("API Key", "", True)]),
+            Screen(view, "checkbox", message="多选", choices=[item]),
+            Screen(
+                view,
+                "select",
+                message="设备",
+                choices=terminal_ui.with_cancel([item], "取消"),
+            ),
+        ]:
+            cancel = next(f for f in screen.render(66, 18) if f[1].strip() == "取消")
+            app.exit.reset_mock()
+            cancel[2](SimpleNamespace(event_type=MouseEventType.MOUSE_UP))
+            app.exit.assert_called_once()
+            assert isinstance(app.exit.call_args.kwargs["exception"], KeyboardInterrupt)
+
+
+def test_custom_login_cancel_and_empty_form_do_not_save(
+    terminal, tmp_path, monkeypatch
+):
+    pipe, _ = terminal
+    visited = drive_screens(
+        monkeypatch,
+        pipe,
+        [
+            "\x1b[F" + ENTER,
+            "demo" + DOWN + "unused" + DOWN + RIGHT + ENTER,
+            ENTER,
+            "incomplete" + ENTER,
+            "\x03",
+        ],
+    )
+    with terminal_ui.interactive_ui() as view:
+        cli._wizard_cookies(view)
+    assert "登录信息" in visited[1][0]
+    assert "未保存，请填写平台名称和 Cookie" in visited[4][2]
+    assert not (tmp_path / "config" / "downloader.json").exists()

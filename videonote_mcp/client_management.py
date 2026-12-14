@@ -19,6 +19,7 @@ from videonote_mcp.terminal_ui import (
     checkbox,
     confirm,
     header,
+    menu_action,
     menu_item,
     message,
     select,
@@ -324,7 +325,7 @@ def _install_agents(selected, inq, *, update=False):
 
 def _return_to_menu(inq, title="操作结果"):
     try:
-        select(title, [menu_item("返回", "back")], "back", inq=inq)
+        select(title, [menu_action("返回", "back")], "back", inq=inq)
     except KeyboardInterrupt:
         pass
 
@@ -372,13 +373,14 @@ def _agent_detail(client: Client, config: Path, inq):
             choices.append(menu_item("启用", "enable", "恢复原有设置", hint="在此 Agent 中重新使用 VideoNote。"))
         if status == "enabled":
             choices.append(menu_item("停用", "disable", "保留设置，可恢复", hint="暂停此 Agent 中的 VideoNote，其他 Agent 不受影响。"))
-        choices.append(menu_item("配置详情", "details", "查看来源和路径", hint="查看发现方式、配置位置和服务名称。"))
+        if choices:
+            choices.append(menu_action("配置详情", "details", hint="查看发现方式、配置位置和服务名称。"))
+        else:
+            choices.append(menu_item("配置详情", "details", "查看来源和路径"))
         if item.status in ("enabled", "disabled"):
-            choices.append(menu_item("移除接入", "remove", "删除注册和存档", hint="保留程序、笔记和模型。再次使用需要重新接入。"))
-        back = menu_item("返回", "back", hint="返回 Agent 列表。")
-        if active_dashboard():
-            back["secondary"] = True
-        choices.append(back)
+            choices.append(menu_action("移除接入", "remove", warning=True,
+                                       hint="删除注册和存档，保留程序、笔记和模型。"))
+        choices.append(menu_action("返回", "back", hint="返回 Agent 列表。"))
         if current in ("enable", "disable") and _can_toggle(item):
             current = "disable" if item.status == "enabled" else "enable"
         if current not in {choice["value"] for choice in choices}:
@@ -427,8 +429,8 @@ def _batch(registrations, config, inq):
     if any(_can_toggle(item) for item in registrations):
         actions.append(menu_item("启用与停用", "manage"))
     if any(item.status in ("enabled", "disabled") for item in registrations):
-        actions.append(menu_item("移除接入", "remove"))
-    action = select("选择操作", [*actions, menu_item("返回", "back")], inq=inq)
+        actions.append(menu_action("移除接入", "remove", warning=True, hint="选择要移除的 Agent，确认后删除接入配置。"))
+    action = select("选择操作", [*actions, menu_action("返回", "back")], inq=inq)
     if action == "back":
         return
     if action == "manage":
@@ -504,15 +506,12 @@ def wizard(config: Path, inq=None) -> None:
         choices = [_agent_card(client, status) for client, status in visible]
         tools = []
         if manual:
-            tools.append(menu_item("手动添加", "manual", hint="找不到常用的 Agent？从支持列表中选择。"))
+            tools.append(menu_action("手动添加", "manual", hint="找不到常用的 Agent？从支持列表中选择。"))
         if sum(item.status in ("enabled", "disabled") or _can_install(item) for item in registrations) >= 2:
-            tools.append(menu_item("批量管理", "batch", hint="为多个 Agent 一起安装、启停或移除接入。"))
+            tools.append(menu_action("批量管理", "batch", hint="为多个 Agent 一起安装、启停或移除接入。"))
         refresh_hint = "已重新检测，列表已更新。" if current == "refresh" else "重新查找本机程序并读取接入状态。"
-        tools += [menu_item("重新检测", "refresh", hint=refresh_hint),
-                  menu_item("返回", "back")]
-        if choices and active_dashboard():
-            for tool in tools:
-                tool["secondary"] = True
+        tools += [menu_action("重新检测", "refresh", hint=refresh_hint),
+                  menu_action("返回", "back")]
         choices.extend(tools)
         if current not in {choice["value"] for choice in choices}:
             current = None
@@ -533,7 +532,7 @@ def wizard(config: Path, inq=None) -> None:
                 header("配置向导", "Agent 管理 · 手动添加")
                 message("仅选择你已安装的 Agent。确认接入后才会修改配置。", "muted")
                 choice = select("选择 Agent", [menu_item(c.name, c.key) for c in manual]
-                                + [menu_item("返回", "back")], inq=inq)
+                                + [menu_action("返回", "back")], inq=inq)
                 if choice == "back":
                     continue
             client = next((c for c in available if c.key == choice), None)

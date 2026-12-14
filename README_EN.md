@@ -60,7 +60,9 @@ Xiaohongshu, Douyin, Kuaishou, TikTok and YouTube can use timestamped descriptio
 
 For Xiaohongshu and Douyin, you can paste the app's share text with a single link. Keep the original Xiaohongshu short URL. If Douyin's metadata endpoint is unavailable, VideoNote can read the public post in a temporary Chrome, Edge or Chromium session. Login requirements and expired links can still prevent access.
 
-Run `videonote setup` to open the settings dashboard. Use the arrow keys to move between cards, Enter to open or confirm, and Esc to go back or exit from the home screen. You can also click a card. Space toggles a checkbox. In forms, Up, Down, or Tab switches fields and Left or Right moves the cursor. Run `videonote setup --plain` for numbered menus.
+Run `videonote setup` to open the settings dashboard. Cards show current settings. Buttons along the bottom let you test a model, refresh a list, or go back. Click a card or button, or use the arrow keys to move and Enter to confirm. Esc goes back or exits from the home screen.
+
+Press Down from the last row of cards to reach the buttons, or press End to jump there from a long list. Press Up to return to the same card. Space toggles a checkbox. In forms, Up, Down, or Tab switches fields and Left or Right moves the cursor. Run `videonote setup --plain` for numbered menus.
 
 Open **Agent 管理 (Manage agents)** to see one card per detected agent and its VideoNote status. Choose an agent to connect, update, disable, restore, remove, or inspect its registration. The dashboard labels entries found only through configuration files. Use the toolbar to add a missing agent, manage several at once, or rescan.
 
