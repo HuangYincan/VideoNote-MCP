@@ -17,12 +17,8 @@ class CookieConfigManager:
         # 默认落在 VIDEONOTE_CONFIG_DIR（由 videonote_mcp.config 设置），避免依赖 CWD
         if filepath is None:
             filepath = str(Path(os.environ.get("VIDEONOTE_CONFIG_DIR", "config")) / "downloader.json")
+        # read_json treats a missing file as empty. Create it only on the first save.
         self.path = Path(filepath)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        if not self.path.exists():
-            with self._lock:
-                if not self.path.exists():
-                    self._write({})
 
     def _read(self) -> Dict[str, Dict[str, str]]:
         return read_json(self.path)
@@ -37,7 +33,7 @@ class CookieConfigManager:
             # 旧格式 {platform: "cookie 字符串"} 兼容：新格式 {platform: {cookie: ...}}
             # 值类型异常不裸崩（json_store 容错只覆盖文件层，不覆盖值类型，#125 B9）
             if isinstance(val, dict):
-                return val.get("cookie")
+                val = val.get("cookie")
             return val if isinstance(val, str) else None
 
     def get_browser(self, platform: str) -> Optional[str]:
@@ -45,16 +41,17 @@ class CookieConfigManager:
         with self._lock:
             val = self._read().get(platform)
             if isinstance(val, dict):
-                return val.get("browser") or None
+                name = val.get("browser")
+                return name if isinstance(name, str) and name else None
             return None
 
-    def set(self, platform: str, cookie: str):
+    def set(self, platform: str, cookie: str, *, replace_browser: bool = False):
         with self._lock:
             data = self._read()
-            # 保留已配置的 browser（set_browser 与 set 互不覆盖，#C2）
+            # 除非用户在设置页主动切换来源，否则保留浏览器选项（#C2）。
             browser = data[platform].get("browser") if isinstance(data.get(platform), dict) else None
             data[platform] = {"cookie": cookie}
-            if browser:
+            if browser and not replace_browser:
                 data[platform]["browser"] = browser
             self._write(data)
 
@@ -81,7 +78,8 @@ class CookieConfigManager:
             data = self._read()
             out = {}
             for k, v in data.items():
-                out[k] = v.get("cookie", "") if isinstance(v, dict) else (v if isinstance(v, str) else "")
+                cookie = v.get("cookie") if isinstance(v, dict) else v
+                out[k] = cookie if isinstance(cookie, str) else ""
             return out
 
     def exists(self, platform: str) -> bool:

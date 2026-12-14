@@ -8,7 +8,7 @@ import tempfile
 import threading
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any, List, Optional, Tuple, Union
+from typing import Any, Callable, List, Optional, Tuple, Union
 from uuid import uuid4
 
 from dotenv import load_dotenv
@@ -27,8 +27,9 @@ from app.models.audio_model import AudioDownloadResult, safe_audio_download_resu
 from app.models.model_config import ModelConfig
 from app.models.notes_model import NoteResult
 from app.models.transcriber_model import TranscriptResult, TranscriptSegment
-from app.services import note_cache, pipeline
+from app.services import note_cache, pipeline, video_analysis
 from app.services.constant import get_downloader as _new_downloader
+from app.services.media_plan import plan_media
 from app.services.provider import ProviderService
 from app.transcriber.base import Transcriber
 from app.transcriber.transcriber_provider import _transcribers, get_transcriber
@@ -40,6 +41,7 @@ from app.utils.task_manifest import record_task_paths
 from app.utils.url_safety import sanitize_error_text, sanitize_url
 from app.utils.video_helper import generate_screenshot
 from app.utils.video_reader import VideoReader
+from app.video_providers import VideoSettings
 
 # ------------------ 环境变量与全局配置 ------------------
 
@@ -250,6 +252,7 @@ class NoteGenerator:
         self.transcriber: Optional[Transcriber] = None
         self.video_path: Optional[Path] = None
         self.video_img_urls=[]
+        self.visual_analysis = {}
         # 本次转写的来源（跨任务缓存分键）：None / "subtitle" / engine_key(...)。promote 用。
         self._transcript_engine: Optional[str] = None
         logger.info("NoteGenerator 初始化完成")
@@ -274,12 +277,16 @@ class NoteGenerator:
         comments_limit: int = 20,
         output_path: Optional[str] = None,
         notes_dir: Optional[str] = None,
-        video_understanding: bool = False,
+        video_understanding: Optional[bool] = None,
         video_interval: int = 0,
         grid_size: Optional[List[int]] = None,
         cancel_event: Optional[threading.Event] = None,
         material_only: bool = False,
         publish_success: bool = True,
+        media_mode: str = "auto",
+        intent: str = "",
+        video_settings: Optional[VideoSettings] = None,
+        video_fallback: Optional[Callable[[], VideoSettings]] = None,
     ) -> NoteResult | None:
         """
         主流程：按步骤依次下载、转写、GPT 总结、截图/链接处理、存库、返回 NoteResult。
@@ -314,6 +321,7 @@ class NoteGenerator:
             # 重置实例状态：NoteGenerator 若被复用跑第二个任务，不清会串上一个任务的数据
             self.video_path = None
             self.video_img_urls = []
+            self.visual_analysis = {}
             self.transcriber = None
             self._transcript_engine = None
             self._update_status(task_id, TaskStatus.PARSING)
@@ -384,6 +392,8 @@ class NoteGenerator:
                 except Exception as e:
                     logger.warning(f"加载转写缓存失败: {sanitize_error_text(e)}")
 
+            if transcript is not None and not (transcript.full_text or "").strip():
+                transcript = None
             # 缓存没有，尝试获取平台字幕
             if transcript is None:
                 logger.info("尝试获取平台字幕（优先于音频下载）...")
@@ -394,7 +404,7 @@ class NoteGenerator:
                         transcript = downloader.download_subtitles(
                             video_url, cancel_event=cancel_event
                         )
-                    if transcript and transcript.segments:
+                    if transcript and transcript.segments and transcript.full_text.strip():
                         logger.info(f"成功获取平台字幕，共 {len(transcript.segments)} 段")
                         write_json_atomic(transcript_cache_file, asdict(transcript))
                         self._transcript_engine = note_cache.SUBTITLE_KEY
@@ -409,47 +419,130 @@ class NoteGenerator:
                     logger.warning(f"获取平台字幕失败: {sanitize_error_text(e)}，将下载音频后转写")
                     transcript = None
 
-            # 2. 下载音频/视频
-            # 有字幕时只提取元信息，不下载音视频文件（除非需要截图/视频理解）。
-            # format 直接声明 "screenshot" 也视为需要视频：否则 prompt 注入的标记指令
-            # 让 LLM 输出 *Screenshot-[mm:ss]，但 video_path=None 时替换被跳过 → 标记残留
-            has_transcript = transcript is not None
-            need_full_download = (
-                not has_transcript
-                or screenshot
-                or video_understanding
-                or ("screenshot" in (_format or []))
-            )
-            audio_meta = self._download_media(
-                downloader=downloader,
-                video_url=video_url,
-                quality=quality,
-                audio_cache_file=audio_cache_file,
-                status_phase=TaskStatus.DOWNLOADING,
-                platform=platform,
-                output_path=output_path,
-                screenshot=screenshot,
-                video_understanding=video_understanding,
-                video_interval=video_interval,
-                grid_size=grid_size,
-                skip_download=not need_full_download,
-                cancel_event=cancel_event,
-            )
+            settings = video_settings or VideoSettings()
+            local = None
+            if platform == "local" and media_mode != "speed" and Path(str(video_url)).is_file():
+                try:
+                    local = video_analysis.probe(Path(str(video_url)))
+                except RuntimeError:
+                    pass  # 交给既有下载器处理无法探测的格式
+            silent = bool(local and local.video and not local.audio)
+            audio_only = platform == "xiaoyuzhou" or bool(local and not local.video)
 
-            # 3. 如果前面没拿到字幕，走转写流程
+            def choose(title="", duration=0):
+                visual = True if silent and video_understanding is None else video_understanding
+                if settings.text_only and media_mode == "auto" and visual is None:
+                    visual = False
+                return plan_media(
+                    media_mode, intent, transcript, title=title, duration=duration, audio_only=audio_only,
+                    visual=visual,
+                    screenshot=screenshot,
+                )
+
+            def acquire(plan):
+                return self._download_media(
+                    downloader=downloader, video_url=video_url, quality=quality,
+                    audio_cache_file=audio_cache_file, status_phase=TaskStatus.DOWNLOADING,
+                    platform=platform, output_path=output_path, screenshot=screenshot,
+                    video_understanding=plan.selected == "quality", video_interval=video_interval,
+                    grid_size=grid_size, skip_download=plan.selected == "speed",
+                    cancel_event=cancel_event, strict_text=media_mode == "speed",
+                    make_grid=False, silent=silent,
+                )
+
+            plan = choose()
+            if video_fallback and plan.selected == "quality":
+                settings = video_fallback()
+            warnings = []
+            handoff_video = False
+            try:
+                audio_meta = acquire(plan)
+            except TaskCancelledError:
+                raise
+            except Exception:
+                if plan.selected != "quality" or screenshot or not transcript:
+                    raise
+                warnings.append("视频获取失败，本次仅使用已有文字")
+                plan = plan_media("speed", "", transcript)
+                self.video_path = None
+                audio_meta = acquire(plan)
+
+            if transcript is None and (silent or (self.video_path and not audio_meta.file_path)):
+                transcript = TranscriptResult(language=None, full_text="", segments=[])
             if transcript is None:
                 transcript = self._get_transcript(
-                    downloader=downloader,
-                    video_url=video_url,
-                    audio_file=audio_meta.file_path,
-                    transcript_cache_file=transcript_cache_file,
-                    status_phase=TaskStatus.TRANSCRIBING,
-                    task_id=task_id,
-                    # 上方 line 287-304 已试过 downloader.download_subtitles；无字幕视频
-                    # 再让 _get_transcript 调一次 pipeline.fetch_subtitles 是重复 API 调用
-                    skip_subtitle=True,
-                    cancel_event=cancel_event,
+                    downloader=downloader, video_url=video_url, audio_file=audio_meta.file_path,
+                    transcript_cache_file=transcript_cache_file, status_phase=TaskStatus.TRANSCRIBING,
+                    task_id=task_id, skip_subtitle=True, cancel_event=cancel_event,
                 )
+
+            # 元信息或 ASR 到达后只允许升级一次，避免重复转写或下载。
+            if media_mode == "auto" and plan.selected != "quality" and not warnings:
+                revised = choose(audio_meta.title or "", audio_meta.duration)
+                if revised.selected == "quality":
+                    if video_fallback:
+                        settings = video_fallback()
+                    try:
+                        audio_meta = acquire(revised)
+                        plan = revised
+                    except TaskCancelledError:
+                        raise
+                    except Exception:
+                        self.video_path = None
+                        warnings.append("画面补取失败，保留已有文字")
+            # 纯文本通道可直接使用已有文字。
+            if settings.gateway and media_mode != "speed" and (settings.text_only or self.video_path):
+                self.visual_analysis = video_analysis.analyze_gateway(
+                    settings, self.video_path, transcript.segments, cues=plan.cues,
+                    sample=media_mode == "auto", cancel_event=cancel_event,
+                )
+                if self.visual_analysis.get("warning"):
+                    warnings.append(self.visual_analysis["warning"])
+            if plan.selected == "quality" and self.video_path:
+                if not audio_meta.file_path:
+                    warnings.append("没有可用音轨，仅核对画面和已有文字")
+                if settings.deployment != "grid" and not settings.gateway:
+                    try:
+                        self.visual_analysis = video_analysis.analyze_video(
+                            settings, self.video_path, audio_meta.file_path, cues=plan.cues,
+                            sample=media_mode == "auto", cancel_event=cancel_event,
+                        )
+                        if self.visual_analysis.get("warning"):
+                            warnings.append(self.visual_analysis["warning"])
+                    except TaskCancelledError:
+                        raise
+                    except (OSError, RuntimeError, ValueError):
+                        warnings.append("视频服务不可用")
+                # A video-capable host can inspect the original directly. Preserve
+                # contact sheets only for callers explicitly requesting frames.
+                handoff_video = (
+                    material_only and not video_fallback and settings.deployment == "grid"
+                    and not (video_understanding or grid_size or screenshot)
+                )
+                if video_fallback and not self.visual_analysis.get("segments"):
+                    warnings.append("辅助模型未完成视频分析，画面经过未经核实。请检查辅助模型配置。")
+                elif (not handoff_video and not self.visual_analysis.get("segments")
+                      and (material_only or settings.deployment == "grid")):
+                    if settings.deployment != "grid":
+                        warnings.append("没有模型画面观察，回退到本地拼图")
+                    try:
+                        self._read_grid(video_interval, grid_size, screenshot, cancel_event)
+                    except TaskCancelledError:
+                        raise
+                    except (RuntimeError, ValueError, OSError):
+                        if screenshot or not transcript.full_text:
+                            raise
+                        warnings.append("抽帧失败，仅使用已有文字")
+                    if not self.video_img_urls and not transcript.full_text:
+                        raise RuntimeError("没有取得可用文字或画面")
+            _check_cancel(cancel_event)
+            used = "agent_video" if handoff_video else "grid" if self.video_img_urls else "text"
+            if self.visual_analysis.get("segments"):
+                used = "frames" if settings.gateway else "video"
+            media_decision = {
+                "requested": media_mode, "selected": plan.selected, "reason": plan.reason,
+                "warnings": warnings, "deployment": settings.deployment, "used": used,
+            }
 
             # 3.4 转写就绪后 promote 进跨任务缓存（按来源分键：subtitle / 引擎；另存音频媒体）。
             #     本次转写来自 per-task 缓存（_transcript_engine 为 None）时不动作。
@@ -478,6 +571,7 @@ class NoteGenerator:
                 material = self._build_note_material(
                     task_id, audio_meta, transcript, comments_danmaku, cancel_event=cancel_event
                 )
+                material.update(media_decision=media_decision, visual_analysis=self.visual_analysis)
                 _check_cancel(cancel_event)
                 # 先持久化全局索引，再发布 SUCCESS；否则数据库写失败时会短暂留下
                 # 「状态成功但任务不可枚举」的假成功。MCP 编排传 False，最终状态由
@@ -495,6 +589,11 @@ class NoteGenerator:
                 logger.info(f"素材准备完成 (task_id={task_id})")
                 return NoteResult(markdown="", transcript=transcript, audio_meta=audio_meta, material=material)
 
+            # 不把视频服务失败后的图片改发给独立的总结供应商。
+            if self.video_path and settings.deployment != "grid" and not self.visual_analysis.get("segments"):
+                if not transcript.full_text:
+                    raise RuntimeError("视频分析未成功且没有可用转写，请重试视频服务或选择拼图模式")
+                warnings.append("总结仅使用文字，未将图片发送到其他供应商")
             # 3. GPT 总结
             markdown = self._summarize_text(
                 audio_meta=audio_meta,
@@ -583,6 +682,7 @@ class NoteGenerator:
                 transcript=transcript,
                 audio_meta=audio_meta,
                 note_dir=str(_note_dir) if _note_dir is not None else None,
+                media_decision=media_decision, visual_analysis=self.visual_analysis,
             )
 
         except TaskCancelledError:
@@ -722,6 +822,14 @@ class NoteGenerator:
         logger.error("任务异常 (task_id=%s): %s", task_id, safe_error)
         self._update_status(task_id, TaskStatus.FAILED, message=safe_error)
 
+    def _read_grid(self, interval, grid, screenshot, cancel_event):
+        reader = VideoReader(
+            video_path=str(self.video_path), grid_size=tuple(grid or ([2, 2] if screenshot else [3, 3])),
+            frame_interval=interval if interval and interval > 0 else 6,
+            unit_width=960, unit_height=540, save_quality=80, cancel_event=cancel_event,
+        )
+        self.video_img_urls = reader.run(cancel_event=cancel_event)
+
     def _download_media(
         self,
         downloader: Downloader,
@@ -737,6 +845,9 @@ class NoteGenerator:
         grid_size: List[int],
         skip_download: bool = False,
         cancel_event: Optional[threading.Event] = None,
+        strict_text: bool = False,
+        make_grid: bool = True,
+        silent: bool = False,
     ) -> AudioDownloadResult | None:
         """
         1. 检查音频缓存；若不存在，则根据需要下载音频或视频（若需截图/可视化）。
@@ -768,10 +879,11 @@ class NoteGenerator:
         # 记录下载目录与音频缓存到 manifest（尽力而为）
         record_task_paths(task_id, [dl_dir, audio_cache_file])
 
-        # 已有缓存，尝试加载
+        need_video = screenshot or video_understanding
+        cached = None
+        cached_video = None
         if audio_cache_file.exists():
             logger.info(f"检测到音频缓存 ({audio_cache_file})，直接读取")
-            cached = None
             try:
                 data = json.loads(audio_cache_file.read_text(encoding="utf-8"))
                 cached = AudioDownloadResult(**data)
@@ -780,14 +892,19 @@ class NoteGenerator:
             except Exception as e:
                 logger.warning(f"读取音频缓存失败，将重新下载：{sanitize_error_text(e)}")
             if cached is not None:
+                if cached.video_path:
+                    candidate = Path(cached.video_path)
+                    if candidate.is_file() and candidate.stat().st_size:
+                        cached_video = candidate
                 # 需要真实音频文件（无字幕/截图/视频理解）时，file_path 缺失或悬空
                 # 视为缓存失效（JSON 在但实体没了不能直接返回；None 曾因 falsy 被吞、
                 # 转写时 Path(None) 抛误导性 TypeError——#119 置空路径后暴露）
                 if not skip_download and (
-                    cached.file_path is None or not Path(cached.file_path).is_file()
+                    not cached.file_path or not Path(cached.file_path).is_file() or not Path(cached.file_path).stat().st_size
                 ):
                     logger.warning(f"音频缓存无实体文件，将重新下载：{cached.file_path!r}")
-                else:
+                    cached = None
+                elif not need_video:
                     return cached
 
         # 有字幕且不需要截图/视频理解时，只提取元信息不下载文件
@@ -805,7 +922,7 @@ class NoteGenerator:
                 )
                 # 命中转写缓存时媒体没真下载，audio.file_path 是悬空路径；
                 # 从跨任务缓存复制音频到本任务 raw/，audio_path 才有真实文件
-                cached_media = note_cache.lookup_media(str(video_url), platform, dl_dir)
+                cached_media = None if strict_text else note_cache.lookup_media(str(video_url), platform, dl_dir)
                 if cached_media:
                     audio.file_path = cached_media
                 else:
@@ -822,50 +939,40 @@ class NoteGenerator:
             except TaskCancelledError:
                 raise
             except Exception as exc:
-                logger.warning(f"元信息提取失败，将尝试完整下载: {sanitize_error_text(exc)}")
+                # 字幕已经可用时，元信息异常不能改变取材策略或破坏已有文字。
+                logger.warning("元信息提取失败，保留字幕并跳过媒体下载: %s", sanitize_error_text(exc))
+                return AudioDownloadResult(None, "视频笔记", 0, None, platform, task_id, {})
 
-        # 判断是否需要下载视频
-        need_video = screenshot or video_understanding
-        # grid_size 缺省：截图模式 [2,2]；视频理解模式 [3,3]。空 grid_size 会让
-        # VideoReader 收到空 tuple 报「视频处理失败」，故统一在这里兜底
-        if need_video and not grid_size:
-            grid_size = [2, 2] if screenshot else [3, 3]
-
-        frame_interval = video_interval if video_interval and video_interval > 0 else 6
         if need_video:
-            try:
-                _check_cancel(cancel_event)
-                logger.info("开始下载视频")
-                video_path_str = downloader.download_video(
+            _check_cancel(cancel_event)
+            # 音频缓存命中不代表视频存在。复用实体，但总要恢复当前实例的路径与帧。
+            if cached_video:
+                self.video_path = cached_video
+            else:
+                self.video_path = Path(downloader.download_video(
                     video_url, output_dir=dl_dir, cancel_event=cancel_event
-                )
-                self.video_path = Path(video_path_str)
-                logger.info(f"视频下载完成：{self.video_path}")
+                ))
+            if not self.video_path.is_file() or not self.video_path.stat().st_size:
+                raise RuntimeError("视频文件不存在或为空")
+            if platform != "local":
                 record_task_paths(task_id, [self.video_path])
-
-                if grid_size:
-                    reader = VideoReader(
-                        video_path=str(self.video_path),
-                        grid_size=tuple(grid_size),
-                        frame_interval=frame_interval,
-                        unit_width=960,
-                        unit_height=540,
-                        save_quality=80,
-                        cancel_event=cancel_event,
-                    )
-                    self.video_img_urls = reader.run(cancel_event=cancel_event)
-                else:
-                    logger.info("未指定 grid_size，跳过缩略图生成")
-            except TaskCancelledError:
-                raise
-            except Exception as exc:
-                logger.error(f"视频下载失败：{sanitize_error_text(exc)}")
-                self._handle_exception(task_id, exc)
-                raise
+            if make_grid:
+                self._read_grid(video_interval, grid_size, screenshot, cancel_event)
+            if cached or silent:
+                audio = cached or downloader.download(
+                    video_url=video_url, quality=quality, output_dir=dl_dir, need_video=True,
+                    skip_download=True, cancel_event=cancel_event,
+                )
+                if silent:
+                    audio.file_path = None
+                audio.video_path = str(self.video_path)
+                write_json_atomic(audio_cache_file, safe_audio_download_result_dict(audio))
+                return audio
 
         # 视频已在本地时（screenshot/视频理解模式）从视频提取音频，不再第二次网络下载
         # （docs/05 #33：旧实现 download_video + download 各下载一次）。
         # skip_download=True 只做轻量 extract_info（metadata），拿到 title/duration/cover。
+        metadata = None
         if getattr(self, "video_path", None) and self.video_path and self.video_path.exists():
             try:
                 _check_cancel(cancel_event)
@@ -877,6 +984,7 @@ class NoteGenerator:
                     skip_download=True,
                     cancel_event=cancel_event,
                 )
+                metadata = audio
                 audio.file_path = _extract_audio_from_video(str(self.video_path), dl_dir, cancel_event)
                 audio.video_path = str(self.video_path)
                 write_json_atomic(audio_cache_file, safe_audio_download_result_dict(audio))
@@ -899,14 +1007,21 @@ class NoteGenerator:
                 need_video=need_video,
                 cancel_event=cancel_event,
             )
+            if self.video_path:
+                audio.video_path = str(self.video_path)
             write_json_atomic(audio_cache_file, safe_audio_download_result_dict(audio))
             logger.info(f"音频下载并缓存成功 ({audio_cache_file})")
             return audio
         except TaskCancelledError:
             raise
         except Exception as exc:
+            if metadata is not None and self.video_path and not video_analysis.probe(self.video_path).audio:
+                # DASH 视频流不带声音且音轨补取失败，保留可核对的画面。
+                metadata.file_path = None
+                metadata.video_path = str(self.video_path)
+                write_json_atomic(audio_cache_file, safe_audio_download_result_dict(metadata))
+                return metadata
             logger.error(f"音频下载失败：{sanitize_error_text(exc)}")
-            self._handle_exception(task_id, exc)
             raise
 
 
@@ -1103,6 +1218,7 @@ class NoteGenerator:
         material = {
             "title": audio_meta.title if audio_meta else None,
             "transcript": asdict(transcript) if transcript else None,
+            "visual_analysis": getattr(self, "visual_analysis", {}),
             "frames": list(self.video_img_urls),  # 已是 data URI，pipeline 兼容直接透传
             "comments_danmaku": comments_danmaku,
             "video_path": str(self.video_path) if self.video_path else None,

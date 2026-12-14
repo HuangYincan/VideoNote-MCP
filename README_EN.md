@@ -39,7 +39,7 @@ Windows / Linux / macOS: install [uv](https://docs.astral.sh/uv/getting-started/
 uvx videonote@latest install
 ```
 
-Choose your client and transcription setup, then restart the client or reconnect MCP. Provide a link, a local audio/video file path, or existing subtitles / transcripts for the conversation assistant to organize into notes. The default workflow needs no LLM API key.
+Choose your agent and transcription setup, then restart the agent or reconnect MCP. Provide a link, a local audio/video file path, or existing subtitles / transcripts for the conversation assistant to organize into notes. The default workflow needs no LLM API key.
 
 [Full installation guide (Chinese)](docs/04-使用手册.md#安装) · [Configuration and platform login (Chinese)](docs/04-使用手册.md#配置装完必做)
 
@@ -49,6 +49,26 @@ Choose your client and transcription setup, then restart the client or reconnect
 - **Local video:** MP4, MKV, MOV, WebM and other files, with audio extraction for transcription and optional frame extraction.
 - **Audio / recordings:** MP3, WAV, M4A, FLAC and other files for podcasts, lectures and meetings; multiple recordings can be merged before transcription.
 - **Subtitles / transcripts:** SRT, VTT, JSON transcript results or text such as TXT. Provide a file or paste the content for the conversation assistant to organize directly into notes, without transcribing again.
+
+## Adaptive video analysis
+
+**Agents that can review video open the MP4 directly.** Image-only and text-only agents pass `agent_can_view_video=False` on their first call to `inspect_video_segment` or `prepare_note_material`. When visual analysis is needed, VideoNote calls WeMM, Gemini or a configured MP4 endpoint directly. If the video tool cannot open a prepared clip, pass the same flag with its task ID to reuse it. Contact sheets and stills are available on demand for previews and detail checks. Host tools and remote models may upload media or incur charges.
+
+For full videos, the default `auto` mode checks captions, intent and visual cues before fetching video. Use `media_mode="speed"` for available text only or `media_mode="quality"` for full video processing. Use `inspect_video_segment(video_url=url, at=97)` to review the seconds around 01:37, or pass `step=2` to locate a numbered step. Add `locate_only=True` to inspect timing evidence before visual analysis. When captions are insufficient, the tool can check chapters, Bilibili preview images and bounded samples with local Whisper. Review the candidates if `needs_time_range` is set. If partial reads fail, ask the user before downloading the full video. Poll the new task ID for results.
+
+Xiaohongshu, Douyin, Kuaishou, TikTok and YouTube can use timestamped descriptions when accessible. For Bilibili, use a link with `?p=N` for the intended part. Pass `search_start` and `search_end` in seconds to narrow the search for a step or subquestion. On Bilibili and YouTube, use `play_url` to review the result. If the evidence is insufficient, check `locator.preview_sheet` for timestamped previews when available.
+
+For Xiaohongshu and Douyin, you can paste the app's share text with a single link. Keep the original Xiaohongshu short URL. If Douyin's metadata endpoint is unavailable, VideoNote can read the public post in a temporary Chrome, Edge or Chromium session. Login requirements and expired links can still prevent access.
+
+Run `videonote setup` to open the settings dashboard. Cards show current settings. Buttons along the bottom let you test a model, refresh a list, or go back. Click a card or button, or use the arrow keys to move and Enter to confirm. Esc goes back or exits from the home screen.
+
+Press Down from the last row of cards to reach the buttons, or press End to jump there from a long list. Press Up to return to the same card. Space toggles a checkbox. In forms, Up, Down, or Tab switches fields and Left or Right moves the cursor. Run `videonote setup --plain` for numbered menus.
+
+Open **Agent 管理 (Manage agents)** to see one card per detected agent and its VideoNote status. Choose an agent to connect, update, disable, restore, remove, or inspect its registration. The dashboard labels entries found only through configuration files. Use the toolbar to add a missing agent, manage several at once, or rescan.
+
+Update checks and auxiliary model tests show their result on the same page until you press Enter, press Esc, or click Back. QR sign-in and model downloads also show progress inside the wizard.
+
+Open **视频理解 → 辅助模型** (Video understanding → Auxiliary model) and select the current agent alone (default), native WeMM GGUF weights, the Google Gemini API, a loopback server, or a remote HTTPS server. Run `videonote wemm list` to check model files and test GPU compute. See the [WeMM build guide](docs/04-使用手册.md#wemm-的-gpu-加速) for Apple Metal, Linux / WSL2 CUDA, and CPU builds. For a compatible gateway, enter its API base URL and key, then select a model or type a custom ID. Chat Completions and Responses support sampled images with captions or text only. Native MP4 upload requires an explicit video protocol. [Configuration guide (Chinese)](docs/04-使用手册.md#视频理解与素材策略).
 
 ## Export Formats
 
@@ -170,6 +190,8 @@ Video links go through platform detection and download, using platform subtitles
 Solid lines show the default flow: `prepare_note_material` prepares the pack, and the conversation assistant organizes the note. Dashed lines show optional capabilities or fallback paths: use `generate_note` with the configured LLM when the assistant cannot view images or the user requests it. Both platform subtitles and ASR transcripts can be exported independently; the assistant creates other formats on demand. Stage details live in [docs/02-架构设计.md](docs/02-架构设计.md).
 
 ## Task Management
+
+Run `videonote setup` and open Task Management to browse or clean up tasks by name. For matching titles, check the creation time, source platform and short ID. The default cleanup option keeps the note, its screenshots and the task record.
 
 One folder per task `note_results/{task_id}/`: `raw/` (downloaded media) + `gen/` (transcript/note/frames/exports) + control files; a **global task index** lives in the SQLite `video_tasks` table (with semantic titles). `list_tasks` enumerates all tasks (identify by semantic title), `cleanup(task_id, dry_run=True)` inspects a task before cleanup, `cleanup` does per-task / global cleanup (config & models kept by default), and `health_check` verifies FFmpeg / database / whisper readiness.
 

@@ -296,3 +296,23 @@ class TestHostMatches:
         assert not host_matches("https://xiaohongshu.com.evil.com/x", "xiaohongshu.com")
         assert not hostname_matches("xiaohongshu.com.evil.com", "xiaohongshu.com")
         assert not hostname_matches("evilxiaohongshu.com", "xiaohongshu.com")
+
+
+def test_dual_stack_proxy_discards_only_paired_benchmark_alias():
+    from app.utils import url_safety as safety
+
+    v4 = (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("198.18.0.160", 0))
+    v6 = (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2001:2::9a", 0, 0, 0))
+    private = (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("::1", 0, 0, 0))
+    assert not is_public_http_url("https://[2001:2::9a]/")
+    for answers, allowed in (([v4,v6], True), ([v6], False), ([v4,v6,private], False)):
+        safety._host_is_public.cache_clear()
+        with mock.patch("socket.getaddrinfo", return_value=answers), mock.patch.object(
+            safety, "_unpinned_getaddrinfo", return_value=answers
+        ):
+            assert is_public_http_url("https://proxy-sample.example/") is allowed
+            if allowed:
+                assert safety.resolve_public_addrinfo("proxy-sample.example")==[v4]
+            else:
+                with pytest.raises(ValueError):
+                    safety.resolve_public_addrinfo("proxy-sample.example")

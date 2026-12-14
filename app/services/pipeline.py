@@ -562,6 +562,18 @@ def summarize_material(
             continue
         seg_objs.append(TranscriptSegment(**known))
 
+    # 仅为总结组合画面证据；转写缓存、导出字幕和说话人数据保持原样。
+    observations = (material.get("visual_analysis") or {}).get("segments", [])
+    text_notes = (material.get("visual_analysis") or {}).get("text_segments", [])
+    if text_notes:
+        seg_objs.extend(TranscriptSegment(start=o["start"], end=o["end"],
+                          text="[字幕分析，非画面证据] " + o["text"]) for o in text_notes)
+    if observations:
+        seg_objs.extend(TranscriptSegment(start=o["start"], end=o["end"],
+                          text="[画面观察，非原话] " + o["text"]) for o in observations)
+    if observations or text_notes:
+        seg_objs.sort(key=lambda seg: seg.start)
+
     source = GPTSource(
         title=material.get("title") or "",
         segment=seg_objs,

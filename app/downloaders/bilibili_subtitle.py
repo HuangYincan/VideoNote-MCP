@@ -103,6 +103,8 @@ class BilibiliSubtitleFetcher:
             logger.info(f"非分 P 或 p 无效: bvid={bvid} 取第 1 集 cid={cid}")
             return int(cid) if cid else None
         # 单集视频
+        if p is not None and p != 1:
+            return None
         cid = data.get("data", {}).get("cid")
         return int(cid) if cid else None
 

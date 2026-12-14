@@ -269,6 +269,7 @@ class BilibiliDownloader(Downloader, ABC):
 
         ydl_opts = {
             'writesubtitles': True,
+            'noplaylist': True,
             'writeautomaticsub': True,
             'subtitleslangs': langs,
             'subtitlesformat': 'srt/json3/best',  # 支持多种格式

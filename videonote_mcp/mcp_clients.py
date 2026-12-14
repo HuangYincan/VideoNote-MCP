@@ -59,6 +59,12 @@ class Client:
     cli: str | None = None
     detected: bool = False
     issue: str | None = None
+    detected_by: str = ""
+
+    @property
+    def installed(self) -> bool:
+        """A leftover config is still manageable, but does not prove installation."""
+        return self.detected and self.detected_by != "config"
 
     @property
     def name(self) -> str:
@@ -181,6 +187,44 @@ class State:
     status: str  # new, same, update, conflict, plugin
 
 
+def _visible_file(path: Path) -> bool:
+    """An inaccessible program or launcher should not hide other Agents."""
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
+def _desktop_agents(platform: str, home: Path, env: dict) -> set[str]:
+    """Check known application locations without launching apps or crawling the home directory."""
+    if platform == "darwin":
+        roots = [home / "Applications", Path("/Applications")]
+        names = {
+            "codex": "Codex.app", "claude-desktop": "Claude.app", "cursor": "Cursor.app",
+            "kiro": "Kiro.app", "vscode": "Visual Studio Code.app", "opencode": "OpenCode.app",
+        }
+        return {key for key, name in names.items()
+                if any(_visible_file(root / name / "Contents/Info.plist") for root in roots)}
+    if platform == "win32":
+        local = Path(env.get("LOCALAPPDATA") or home / "AppData" / "Local")
+        roots = [local, local / "Programs"]
+        roots += [Path(env[k]) for k in ("ProgramFiles", "PROGRAMFILES", "ProgramFiles(x86)") if env.get(k)]
+        names = {
+            "codex": "Codex/Codex.exe", "claude-desktop": "AnthropicClaude/Claude.exe",
+            "cursor": "cursor/Cursor.exe", "kiro": "Kiro/Kiro.exe",
+            "vscode": "Microsoft VS Code/Code.exe", "opencode": "OpenCode/OpenCode.exe",
+        }
+    else:
+        data = Path(env.get("XDG_DATA_HOME") or home / ".local/share")
+        data_dirs = env.get("XDG_DATA_DIRS") or os.pathsep.join(("/usr/local/share", "/usr/share"))
+        roots = [data] + [Path(p) for p in data_dirs.split(os.pathsep) if p]
+        names = {
+            "cursor": "applications/cursor.desktop", "kiro": "applications/kiro.desktop",
+            "vscode": "applications/code.desktop", "opencode": "applications/opencode.desktop",
+        }
+    return {key for key, name in names.items() if any(_visible_file(root / name) for root in roots)}
+
+
 def clients(platform: str, home: Path, env: dict, which=shutil.which) -> list[Client]:
     claude_home = Path(env.get("CLAUDE_CONFIG_DIR") or home / ".claude")
     # Claude's user MCP map is in .claude.json, adjacent to the default .claude
@@ -197,16 +241,28 @@ def clients(platform: str, home: Path, env: dict, which=shutil.which) -> list[Cl
             desktop = msix[0]
     else:
         desktop = Path(env.get("XDG_CONFIG_HOME") or home / ".config") / "Claude"
-    claude_cli, codex_cli = which("claude"), which("codex")
+    desktop_agents = _desktop_agents(platform, home, env)
     config_root = (home / "Library" / "Application Support" if platform == "darwin" else
                    Path(env.get("APPDATA") or home / "AppData" / "Roaming") if platform == "win32" else
                    Path(env.get("XDG_CONFIG_HOME") or home / ".config"))
     opencode_root = Path(env.get("XDG_CONFIG_HOME") or home / ".config") / "opencode"
     opencode_path = Path(env.get("OPENCODE_CONFIG") or opencode_root / "opencode.json")
-    if not env.get("OPENCODE_CONFIG") and (opencode_root / "opencode.jsonc").is_file():
-        opencode_path = opencode_root / "opencode.jsonc"
+    opencode_issue = None
+    if not env.get("OPENCODE_CONFIG"):
+        try:
+            alternate = opencode_root / "opencode.jsonc"
+            if alternate.is_file():
+                if opencode_path.is_file():
+                    opencode_issue = "OpenCode 同时存在 opencode.json 和 opencode.jsonc，请用 OPENCODE_CONFIG 明确目标配置"
+                opencode_path = alternate
+        except OSError:
+            opencode_issue = "无法检查 OpenCode 配置，请核对目录权限或设置 OPENCODE_CONFIG"
     pi_root = Path(env.get("PI_CODING_AGENT_DIR") or home / ".pi" / "agent")
-    additional = [
+    targets = [
+        ("claude-code", claude_config, "claude"),
+        ("codex", codex_home / "config.toml", "codex"),
+        ("claude-desktop", desktop / "claude_desktop_config.json", None),
+        ("cursor", home / ".cursor" / "mcp.json", "cursor"),
         ("opencode", opencode_path, "opencode"),
         ("pi", pi_root / "mcp.json", "pi"),
         ("grok-build", Path(env.get("GROK_HOME") or home / ".grok") / "config.toml", "grok"),
@@ -215,23 +271,14 @@ def clients(platform: str, home: Path, env: dict, which=shutil.which) -> list[Cl
         ("vscode", config_root / "Code" / "User" / "mcp.json", "code"),
         ("copilot-cli", Path(env.get("COPILOT_HOME") or home / ".copilot") / "mcp-config.json", "copilot"),
     ]
-    candidates = [
-        Client("claude-code", claude_config, claude_cli, bool(claude_cli) or claude_config.is_file()),
-        Client("codex", codex_home / "config.toml", codex_cli, bool(codex_cli) or codex_home.is_dir()),
-        Client("claude-desktop", desktop / "claude_desktop_config.json", detected=desktop.is_dir()),
-        Client("cursor", home / ".cursor" / "mcp.json", detected=(home / ".cursor").is_dir()),
-    ]
-    for key, path, command in additional:
-        executable = which(command)
+    candidates = []
+    for key, path, command in targets:
+        executable = which(command) if command else None
         if key == "kiro" and not executable:
             executable = which("kiro")
-        detected = bool(executable) or path.is_file() or (
-            key not in ("gemini-cli", "grok-build", "opencode") and path.parent.is_dir())
-        issue = None
-        if (key == "opencode" and not env.get("OPENCODE_CONFIG")
-                and (opencode_root / "opencode.json").is_file() and (opencode_root / "opencode.jsonc").is_file()):
-            issue = "OpenCode 同时存在 opencode.json 和 opencode.jsonc；请用 OPENCODE_CONFIG 明确目标配置"
-        candidates.append(Client(key, path, executable, detected, issue))
+        detected_by = "cli" if executable else "app" if key in desktop_agents else "config" if _visible_file(path) else ""
+        issue = opencode_issue if key == "opencode" else None
+        candidates.append(Client(key, path, executable, bool(detected_by), issue, detected_by))
     return candidates
 
 

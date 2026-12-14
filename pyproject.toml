@@ -1,6 +1,6 @@
 [project]
 name = "videonote"
-version = "0.2.7"
+version = "0.3.0"
 description = "VideoNote 能力 MCP 封装：视频链接 → AI Markdown 笔记（内嵌下载/转写/LLM 流水线，无需启动 FastAPI 后端）"
 readme = "README.md"
 # 上界 3.14：faster-whisper(ctranslate2) 等目前尚未提供 3.14 wheel
@@ -21,6 +21,7 @@ dependencies = [
     # >=1.2.0：WhisperModel 才有 revision kwarg（#142 A2 固定模型版本；1.1.1 无此参，传了会 TypeError）
     "faster-whisper>=1.2.0",
     "ffmpeg-python>=0.2.0",
+    "av>=16",  # Seek in MP4 over bounded HTTP Range reads
     "huggingface_hub>=0.30.0",
     "httpx>=0.28.1",
     "pillow>=11.0.0",
@@ -37,6 +38,7 @@ dependencies = [
     "gmssl>=3.2.2",
     # 交互式 setup 向导（方向键选择/高亮；无则回退纯文本提示）
     "InquirerPy>=0.3.4",
+    "prompt-toolkit>=3.0.41,<4",
     # B 站 / 小红书扫码登录（终端 ASCII 二维码）
     "qrcode>=8.0",
     # 保留 Codex MCP 配置中的 TOML 注释和其它设置。

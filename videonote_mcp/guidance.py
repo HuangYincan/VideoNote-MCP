@@ -7,7 +7,25 @@ MANUAL_PATH = "docs/04-使用手册.md"
 
 SERVER_INSTRUCTIONS = f"""VideoNote-MCP：视频转写与笔记，官方仓库 {REPOSITORY_URL}。无需安装 Skills。
 首次使用或异常时先 health_check、get_config，按 checks[].next_steps 处理；默认当前 Agent 写笔记，
-不因未配置 LLM key 阻塞：inspect_video → prepare_note_material → task 轮询 → 读取转写/帧写笔记。
+不因未配置 LLM key 阻塞：inspect_video → prepare_note_material → task 轮询 → 读取转写和可用视频分析写笔记。
+素材策略 media_mode 默认 auto，intent 传任务目标。用户只要字幕用 speed，要求完整音视频用 quality。
+先判断自己能否直接分析连续视频。能看视频时用视频工具打开 clips[].path 或 video_path。
+只能看图片、抽帧或读文字时，首次调用 inspect_video_segment 或 prepare_note_material 就传
+agent_can_view_video=false，需要画面时直接调用辅助视频模型。不要先取拼图、逐帧截图或靠静态图推断动作经过。
+若视频工具打不开已取回的文件，调用 inspect_video_segment(task_id=片段任务ID, question=原问题, agent_can_view_video=false) 复用。
+辅助模型未配置或调用失败时说明限制，提示 videonote setup → 视频理解 → 辅助模型。不要用拼图代替视频分析。
+仅当用户指定截图或需核对细节时可用 task(action="media", media_type="frame", at=原片秒数)。附件会传给宿主。
+片段时间从零开始，原片秒数为片内秒数加 clips[].start。只描述实际看过的内容，区分 VideoNote 提供素材与模型分析。
+用户指定辅助分析可传 use_video_model=true。远程服务可能上传素材并收费，须符合用户授权。不要寻找临时文件。
+检查 media_decision 与 visual_analysis 的覆盖范围。用户只问某时刻或某一步时，跳过整片任务，直接
+inspect_video_segment(video_url=原链接, at=秒数 或 step=序号, question=原问题)，已有任务可改用 task_id。
+仅需步骤或小问的边界时加 locate_only=true，核对 evidence 和 locator.method。preview_asr_inferred 的时间是推测值。
+若 needs_time_range=true，检查 locator.candidates，核实后传 start/end 继续。无法判断时请用户补充时间，不能擅自下载整片。
+各视频平台可用 search_start 和 search_end 限定定位区间，单位为原片秒数。B 站按链接指定的分 P 查找。
+小红书优先使用 App 分享短链。若预检条目标记 use_original_url=true，后续直接使用用户原链接，不展示访问参数。
+若返回 locator.preview_sheet，先看带时间标记的预览图，结合候选语音核对。B 站和 YouTube 可用 play_url 跳转到原片对应时间。
+轮询 task 时，向用户汇报当前阶段、已读取的数据和用时。若 needs_confirmation=true，先展示风险并等待用户明确同意，
+再用待确认的 task_id 和 allow_full_download=true 继续，保留 agent_can_view_video 参数。用户未同意时不得改用整片工具绕过。
 写完笔记后必须根据内容拟定简短、具体的语义任务名（优先采用笔记标题，如「Transformer 自注意力机制讲解」），
 调用 task(task_id, action='rename', title='语义任务名') 回写名称后再交付。名称需描述主题，避免只用 ID、平台名或「视频笔记」；
 task_id 是稳定标识，名称存入 title 并显示在任务列表与详情；不额外调用后备 LLM 起名。

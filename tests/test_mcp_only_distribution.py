@@ -8,11 +8,27 @@ import tomllib
 from pathlib import Path
 from unittest import mock
 
-from videonote_mcp import installer, server
+from videonote_mcp import __version__, installer, server
 from videonote_mcp.hardware import Hardware
 from videonote_mcp.mcp_clients import Client
 
 REPO = Path(__file__).resolve().parents[1]
+
+
+def test_distribution_versions_and_cli_match(tmp_path):
+    project = tomllib.loads((REPO / "pyproject.toml").read_text())["project"]
+    plugin = json.loads((REPO / ".claude-plugin/plugin.json").read_text())
+    packages = tomllib.loads((REPO / "uv.lock").read_text())["package"]
+    locked = next(p for p in packages if p["name"] == project["name"])
+    assert project["version"] == plugin["version"] == locked["version"] == __version__
+    for flag in ("-V", "--version"):
+        version = subprocess.check_output(
+            [sys.executable, "-m", "videonote_mcp", flag], cwd=REPO, text=True,
+            env={**os.environ, "VIDEONOTE_DATA_DIR": str(tmp_path / "unused")},
+            timeout=10,
+        )
+        assert version.strip() == f"VideoNote-MCP v{__version__}"
+    assert not (tmp_path / "unused").exists()
 
 
 def test_skills_and_skill_commands_are_not_distributed():

@@ -1,3 +1,4 @@
+import math
 import os
 import threading
 from abc import ABC
@@ -12,6 +13,15 @@ from app.utils.logger import get_logger
 from app.utils.path_helper import get_data_dir
 
 logger = get_logger(__name__)
+
+
+def duration_seconds(photo: dict) -> Optional[float]:
+    """快手作品列表和详情共用毫秒值，缺失或含义不明时由媒体索引确定。"""
+    try:
+        seconds = float(photo.get("duration")) / 1000
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return seconds if math.isfinite(seconds) and seconds >= 1 else None
 
 
 class KuaiShouDownloader(Downloader, ABC):
@@ -82,8 +92,8 @@ class KuaiShouDownloader(Downloader, ABC):
             return AudioDownloadResult(
                 file_path=mp3_path,
                 title=title,
-                duration=photo_info['duration'],
-                cover_url=photo_info['coverUrl'],
+                duration=duration_seconds(photo_info) or 0,
+                cover_url=photo_info.get("coverUrl"),
                 platform="kuaishou",
                 video_id=video_id,
                 raw_info={
@@ -103,8 +113,8 @@ class KuaiShouDownloader(Downloader, ABC):
             return AudioDownloadResult(
                 file_path=mp3_path,
                 title=title,
-                duration=photo_info['duration'],
-                cover_url=photo_info['coverUrl'],
+                duration=duration_seconds(photo_info) or 0,
+                cover_url=photo_info.get("coverUrl"),
                 platform="kuaishou",
                 video_id=video_id,
                 raw_info={
@@ -135,8 +145,8 @@ class KuaiShouDownloader(Downloader, ABC):
         return AudioDownloadResult(
             file_path=mp3_path,
             title=title,
-            duration=photo_info['duration'],
-            cover_url=photo_info['coverUrl'],
+            duration=duration_seconds(photo_info) or 0,
+            cover_url=photo_info.get("coverUrl"),
             platform="kuaishou",
             video_id=video_id,
             raw_info={

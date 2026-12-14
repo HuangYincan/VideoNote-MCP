@@ -245,6 +245,17 @@ def _ip_is_global(ip: ipaddress._BaseAddress) -> bool:
         return False
 
 
+def _proxy_dns_answers(infos: list) -> list:
+    """Some dual-stack proxies pair a fake IPv4 address with a benchmark IPv6 alias.
+
+    Drop only the paired alias from both validation and connection pinning. Never
+    allow a literal benchmark IPv6 address or discard unrelated private answers.
+    """
+    if not any(row[0] == socket.AF_INET and row[4][0].startswith(("198.18.", "198.19.")) for row in infos):
+        return infos
+    return [row for row in infos if not (row[0] == socket.AF_INET6 and row[4][0].lower().startswith("2001:2::"))]
+
+
 @functools.lru_cache(maxsize=512)
 def _host_is_public(host: str) -> bool:
     """域名/字面 IP → 是否公网。按 host 缓存，避免批处理内对同一域名重复解析。"""
@@ -261,7 +272,7 @@ def _host_is_public(host: str) -> bool:
         # DNS 解析失败（可能是不存在的域名/断网）：放行，让 yt-dlp 报出真实错误
         logger.warning("URL 主机解析失败（交由下载器报错）: %s", host)
         return True
-    for info in infos:
+    for info in _proxy_dns_answers(infos):
         try:
             ip = ipaddress.ip_address(info[4][0])
         except ValueError:
@@ -400,6 +411,7 @@ def resolve_public_addrinfo(host: str, *, url_for_error: str = "") -> Optional[l
             return None
     if not infos:
         return None
+    infos = _proxy_dns_answers(infos)
     for info in infos:
         try:
             ip = ipaddress.ip_address(info[4][0])

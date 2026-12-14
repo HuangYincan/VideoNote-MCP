@@ -101,7 +101,7 @@ def test_main_dispatch_version_and_no_automatic_network(monkeypatch, capsys):
     assert "尚未检查" in text
 
 
-@pytest.mark.parametrize(("comparison", "expected"), [(1, "发现新版本"), (0, "已是 PyPI 最新"), (-1, "高于 PyPI 最新")])
+@pytest.mark.parametrize(("comparison", "expected"), [(1, "发现新版本"), (0, "已是最新版本"), (-1, "高于 PyPI 最新")])
 def test_about_check_displays_result(monkeypatch, capsys, comparison, expected):
     from videonote_mcp import cli, installer
 
@@ -129,7 +129,7 @@ def test_about_failure_then_retry_and_browser_fallback(monkeypatch, capsys):
     cli._wizard_about(Menu("check", "check", "repository", "back"))
     text = output(capsys)
     assert "检查失败：请重试" in text
-    assert "已是 PyPI 最新" in text
+    assert "已是最新版本" in text
     assert "请手动访问：" + setup_about.PROJECT_LINKS["repository"] in text
 
 

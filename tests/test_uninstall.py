@@ -183,7 +183,7 @@ def test_uninstall_menu_dispatch(tmp_path, config, monkeypatch):
     client = installed(tmp_path)
     monkeypatch.setattr(management, "clients", lambda *_: [client])
     inq = Mock()
-    inq.select.return_value.execute.side_effect = ["uninstall", "back", "back"]
+    inq.select.return_value.execute.side_effect = ["cursor", "remove", "back", "back", "back"]
     inq.checkbox.return_value.execute.return_value = ["cursor"]
     inq.confirm.return_value.execute.return_value = True
     management.wizard(config, inq)

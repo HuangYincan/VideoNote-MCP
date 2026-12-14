@@ -1,12 +1,19 @@
 import functools
 import re
 from typing import Optional
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urljoin, urlsplit
 
 import requests
 
+from app.downloaders.share_cache import ShareCache
 from app.utils.logger import get_logger
-from app.utils.url_safety import assert_public_http_url, host_matches, public_head
+from app.utils.url_safety import (
+    assert_public_http_url,
+    host_matches,
+    public_get,
+    public_head,
+    sanitize_error_text,
+)
 
 logger = get_logger(__name__)
 
@@ -49,15 +56,18 @@ def extract_video_id(url: str, platform: str) -> Optional[str]:
         return match.group(1) if match else None
 
     elif platform == "xiaohongshu":
-        if "xhslink." in url.lower():
+        if host_matches(url, "xhslink.com", "xhslink.cn"):
             resolved_url = resolve_xiaohongshu_short_url(url)
             if resolved_url:
                 url = resolved_url
         # /explore/{id} / discovery/item/{id} / notes/{id} / user/profile/{uid}/{noteId}
-        match = re.search(r"(?:explore|discovery/item|notes)/([0-9a-fA-F]{16,})", url)
+        # Login redirects sometimes contain the original path in the query.
+        # Only the path of an actual note page can identify the post.
+        path = urlsplit(url).path
+        match = re.search(r"/(?:explore|discovery/item|notes)/([0-9a-fA-F]{16,})(?:/|$)", path)
         if match:
             return match.group(1)
-        match = re.search(r"/user/profile/[0-9a-fA-F]+/([0-9a-fA-F]{16,})", url)
+        match = re.search(r"/user/profile/[0-9a-fA-F]+/([0-9a-fA-F]{16,})(?:/|$)", path)
         return match.group(1) if match else None
 
     return None
@@ -148,7 +158,33 @@ def _is_douyin_short_url(url: str) -> bool:
     return host_matches(url, "v.douyin.com")
 
 
-@functools.lru_cache(maxsize=64)
+def _cache_resolved(valid):
+    """Cache successful destinations briefly. A timeout or login page must be retryable."""
+    def decorate(resolve):
+        cache = ShareCache(ttl=90, limit=64)
+
+        @functools.wraps(resolve)
+        def lookup(short_url):
+            key = cache.key(short_url)
+            saved = cache.get(key)
+            if saved is not None:
+                return saved
+            destination = resolve(short_url)
+            if isinstance(destination, str) and destination != short_url and valid(destination):
+                cache.put(key, destination)
+            return destination
+
+        lookup.cache_clear = cache.clear
+        return lookup
+
+    return decorate
+
+
+def _is_bilibili_video(url):
+    return host_matches(url, "bilibili.com") and re.search(r"/video/(?:BV\w+|av\d+)", urlsplit(url).path)
+
+
+@_cache_resolved(_is_bilibili_video)
 def resolve_bilibili_short_url(short_url: str) -> Optional[str]:
     """
     解析哔哩哔哩短链接以获取真实视频链接
@@ -164,11 +200,16 @@ def resolve_bilibili_short_url(short_url: str) -> Optional[str]:
         response = public_head(short_url, timeout=(5, 10))
         return response.url
     except requests.RequestException as e:
-        logger.warning("Error resolving short URL: %s", e)
+        logger.warning("Error resolving short URL: %s", sanitize_error_text(e))
         return None
 
 
-@functools.lru_cache(maxsize=64)
+def _is_douyin_video(url):
+    return (host_matches(url, "douyin.com", "iesdouyin.com")
+            and not urlsplit(url).path.startswith("/login") and parse_douyin_aweme_id(url))
+
+
+@_cache_resolved(_is_douyin_video)
 def resolve_douyin_short_url(short_url: str) -> Optional[str]:
     """解析抖音短链接（v.douyin.com/xxx，App 分享默认形态）以获取真实视频链接。
 
@@ -182,22 +223,44 @@ def resolve_douyin_short_url(short_url: str) -> Optional[str]:
         response = public_head(short_url, timeout=(5, 10))
         return response.url
     except requests.RequestException as e:
-        logger.warning("Error resolving douyin short URL: %s", e)
+        logger.warning("Error resolving douyin short URL: %s", sanitize_error_text(e))
         return None
 
 
-@functools.lru_cache(maxsize=64)
+def _is_xhs_note(url):
+    return host_matches(url, "xiaohongshu.com", "rednote.com") and extract_video_id(url, "xiaohongshu")
+
+
+@_cache_resolved(_is_xhs_note)
 def resolve_xiaohongshu_short_url(short_url: str) -> Optional[str]:
     """解析小红书短链（xhslink.com / xhslink.cn，App 分享默认形态）。
 
-    HEAD 跟随到带 xsec_token 的长链；失败返回 None（调用方保持「解析不出 → 不命中缓存」）。
+    部分短链 HEAD 返回 404，GET 才跳到笔记。保留登录页之前的笔记地址。
     """
     assert_public_http_url(short_url)
     try:
         response = public_head(short_url, timeout=(5, 10))
-        return response.url
+        if _is_xhs_note(response.url):
+            return response.url
+        # Do not make an extra, unauthenticated visit to the note before the
+        # downloader opens it with the user's configured platform session.
+        current = short_url
+        for _ in range(4):
+            with public_get(current, stream=True, allow_redirects=False, timeout=(5, 10)) as page:
+                for hop in [page, *reversed(page.history)]:
+                    if _is_xhs_note(hop.url):
+                        return hop.url
+                location = page.headers.get("Location") if page.is_redirect else None
+                if not location:
+                    return page.url if host_matches(page.url, "xiaohongshu.com", "rednote.com") else None
+                current = urljoin(page.url, location)
+                if host_matches(current, "xiaohongshu.com", "rednote.com"):
+                    return current
+                if not host_matches(current, "xhslink.com", "xhslink.cn"):
+                    return None
+        return None
     except requests.RequestException as e:
-        logger.warning("Error resolving xiaohongshu short URL: %s", e)
+        logger.warning("Error resolving xiaohongshu short URL: %s", sanitize_error_text(e))
         return None
 
 
