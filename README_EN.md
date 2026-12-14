@@ -191,6 +191,8 @@ Solid lines show the default flow: `prepare_note_material` prepares the pack, an
 
 ## Task Management
 
+Run `videonote setup` and open Task Management to browse or clean up tasks by name. For matching titles, check the creation time, source platform and short ID. The default cleanup option keeps the note, its screenshots and the task record.
+
 One folder per task `note_results/{task_id}/`: `raw/` (downloaded media) + `gen/` (transcript/note/frames/exports) + control files; a **global task index** lives in the SQLite `video_tasks` table (with semantic titles). `list_tasks` enumerates all tasks (identify by semantic title), `cleanup(task_id, dry_run=True)` inspects a task before cleanup, `cleanup` does per-task / global cleanup (config & models kept by default), and `health_check` verifies FFmpeg / database / whisper readiness.
 
 ```mermaid

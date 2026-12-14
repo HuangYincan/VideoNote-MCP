@@ -117,6 +117,10 @@ def _migrate_video_tasks(engine):
 
 
 def init_db():
+    # Register all tables before create_all. A fresh setup process loads the task
+    # DAO only when the user opens Task Management, after database initialization.
+    from app.db.models import models, providers, video_tasks  # noqa: F401
+
     engine = get_engine()
 
     Base.metadata.create_all(bind=engine)

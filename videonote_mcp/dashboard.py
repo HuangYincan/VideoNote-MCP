@@ -239,7 +239,7 @@ class Screen:
         self.fields = fields
         if kind == "confirm":
             default = bool(default)
-            self.choices = [
+            self.choices = self.choices or [
                 {"name": "是", "value": True, "secondary": True},
                 {"name": "否", "value": False, "secondary": True},
             ]
@@ -490,11 +490,17 @@ class Screen:
             if (self.home or pane >= 44) and len(items) > 1
             else 1
         )
+        # Give long task titles room without changing the compact settings grid.
+        min_width = max(item.get("min_width", 0) for item in items)
+        if min_width:
+            cols = min(cols, max(1, (pane + 2) // (min_width + 2)))
         self.columns = cols
         bottom = height - (ACTION_ROWS if tools else 1 if self.home else 2)
         remaining = max(1, bottom - begin)
         rows = (len(items) + cols - 1) // cols
-        has_values = any(CARD_SPLIT.search(item["name"]) for item in items)
+        has_values = any(
+            item.get("detail") or CARD_SPLIT.search(item["name"]) for item in items
+        )
         stride = 5 if has_values else 4
         if rows * stride > remaining:
             stride = 3
@@ -508,8 +514,12 @@ class Screen:
         base, extra = divmod(pane - 2 * (cols - 1), cols)
         for pos, item in enumerate(items[start : start + self.page_size], start):
             cell = base + (pos % cols < extra)
-            label, *parts = CARD_SPLIT.split(item["name"], maxsplit=1)
-            detail = parts[0].strip() if parts else ""
+            if "detail" in item:
+                # Titles can contain the same punctuation used by legacy menu labels.
+                label, detail = item["name"], item["detail"]
+            else:
+                label, *parts = CARD_SPLIT.split(item["name"], maxsplit=1)
+                detail = parts[0].strip() if parts else ""
             if self.kind == "checkbox":
                 label = ("[✓] " if pos in self.checked else "[ ] ") + label
             selected = self.index == pos
@@ -548,7 +558,12 @@ class Screen:
             choice = self.choices[self.index]
             name = choice["name"]
             cell = base + (self.index % cols < extra)
-            if any(
+            if "detail" in choice and choice.get("hint"):
+                hint = choice["hint"]
+                if get_cwidth(name) > cell - 3:
+                    hint += " · " + name
+                line(height - 2, "hint", hint)
+            elif any(
                 get_cwidth(part) > cell - (7 if self.kind == "checkbox" else 3)
                 for part in CARD_SPLIT.split(name, maxsplit=1)
             ):

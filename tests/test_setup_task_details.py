@@ -1,11 +1,16 @@
 """Setup task browsing with real disk artifacts; no network, ASR or LLM calls."""
 import json
+from types import SimpleNamespace
 from unittest import mock
 
 import pytest
 
 from videonote_mcp import cli
-from videonote_mcp.task_details import read_task_details, transcript_text
+from videonote_mcp.task_details import (
+    read_task_details,
+    task_display_title,
+    transcript_text,
+)
 
 
 def write_json(path, data):
@@ -38,6 +43,11 @@ class ScriptedPrompts:
     def __init__(self, answers):
         self.answers = iter(answers)
         self.choices = []
+        self.confirmations = []
+
+    def confirm(self, message, default, keybindings):
+        self.confirmations.append((message, default))
+        return SimpleNamespace(execute=lambda: next(self.answers))
 
     def select(self, message, choices, keybindings, default=None):
         self.choices.append(choices)
@@ -46,11 +56,7 @@ class ScriptedPrompts:
             raise answer
         assert answer in [choice["value"] for choice in choices]
 
-        class Result:
-            def execute(self):
-                return answer
-
-        return Result()
+        return SimpleNamespace(execute=lambda: answer)
 
 
 def test_details_prefer_disk_status_and_note_over_index_and_result(task):
@@ -79,6 +85,169 @@ def test_browse_note_transcript_files_and_return_to_list(task, capsys):
     assert str(directory / "raw" / "video.mp4") in output
     assert "[已完成]" in inq.choices[0][0]["name"]  # Index still says PENDING.
     assert [choice["value"] for choice in inq.choices[-1]] == ["demo", "refresh", "back"]
+
+
+def test_cleanup_and_browse_use_same_readable_names(task, monkeypatch):
+    record, _, _ = task
+    other = dict(record, task_id="other-id-12345678", status="FAILED")
+    monkeypatch.setattr("app.db.video_task_dao.list_tasks", lambda: [record, other])
+    browse, clean = ScriptedPrompts(["back"]), ScriptedPrompts(["back"])
+    cli._wizard_data_list(browse)
+    cli._wizard_data_cleanup_one(clean)
+    choices = clean.choices[0]
+    assert choices[:2] == browse.choices[0][:2]
+    assert [row["value"] for row in choices] == ["demo", "other-id-12345678", "back"]
+    assert all(row["name"].startswith("视频学习笔记") for row in choices[:2])
+    assert "[已完成]" in choices[0]["name"] and "2026-10-14 12:30" in choices[0]["name"]
+    assert "[失败]" in choices[1]["name"] and "other-id" in choices[1]["name"]
+
+
+@pytest.mark.parametrize("placeholder", ["", "demo", "youtube", "（无标题）", None])
+def test_legacy_task_titles_fall_back_to_saved_artifacts(task, placeholder):
+    record, directory, root = task
+    record["title"] = placeholder
+    write_json(directory / "gen" / "audio.json", {"title": "原始视频标题"})
+    for expected in ("学习笔记", "原始视频标题"):
+        clean = ScriptedPrompts(["back"])
+        cli._wizard_data_cleanup_one(clean)
+        assert clean.choices[0][0]["name"].startswith(expected)
+        assert read_task_details(record, root)["title"] == expected
+        (directory / "gen" / "note.md").unlink(missing_ok=True)
+    assert record["title"] == placeholder
+
+
+def test_cleanup_uses_readable_local_name_and_does_not_display_remote_link(task):
+    record, directory, _ = task
+    (directory / "gen" / "note.md").unlink()
+    record.update(title="local", platform="local")
+    write_json(directory / "source.json", {"kind": "material", "platform": "local",
+                                           "input": "file:///secret/lesson%201.mp4"})
+    clean = ScriptedPrompts(["back"])
+    cli._wizard_data_cleanup_one(clean)
+    assert clean.choices[0][0]["name"].startswith("lesson 1")
+    assert "secret" not in clean.choices[0][0]["name"]
+    record.update(title="https://example.com/video?token=private", platform="bilibili")
+    write_json(directory / "source.json", {"kind": "material", "platform": "bilibili",
+                                           "input": "https://example.com/video?token=private"})
+    clean = ScriptedPrompts(["back"])
+    cli._wizard_data_cleanup_one(clean)
+    name = clean.choices[0][0]["name"]
+    assert "B 站" in name and "素材" in name and "private" not in name
+
+
+def test_legacy_large_material_keeps_early_title_without_loading_transcript(task):
+    record, directory, root = task
+    record.update(title="youtube", video_id="abcdefghijk")
+    (directory / "gen" / "note.md").unlink()
+    (directory / "gen" / "audio.json").write_text("broken")
+    result = directory / "result.json"
+    write_json(result, {"kind": "material", "title": "有字幕的长课", "transcript": "长" * 100000})
+    with mock.patch("pathlib.Path.read_text", side_effect=AssertionError("unbounded read")):
+        assert task_display_title(record, root) == "有字幕的长课"
+    write_json(result, {"kind": "material", "title": "abcdefghijk"})
+    write_json(directory / "source.json", {"platform": "youtube", "kind": "segment"})
+    assert task_display_title(record, root) == "YouTube · 片段回看"
+
+
+def test_local_title_can_equal_video_id_and_needs_no_metadata_reads(task):
+    record, _, root = task
+    record.update(platform="local", title="产品设计周会", video_id="产品设计周会")
+    with mock.patch("pathlib.Path.open", side_effect=AssertionError("unexpected disk read")):
+        assert task_display_title(record, root) == "产品设计周会"
+
+
+def test_cleanup_ignores_invalid_task_ids_before_reading_files(task, monkeypatch, capsys):
+    record, _, _ = task
+    invalid = [{"task_id": value} for value in ("../outside", " padded ", "", None, 42)]
+    monkeypatch.setattr("app.db.video_task_dao.list_tasks", lambda: [*invalid, record])
+    prompts = ScriptedPrompts(["back"])
+    with mock.patch.object(cli, "read_task_status", return_value="SUCCESS") as read:
+        cli._wizard_data_cleanup_one(prompts)
+    assert [row["value"] for row in prompts.choices[0]] == ["demo", "back"]
+    assert read.call_count == 1
+    assert "标识无效" in capsys.readouterr().out
+
+
+def test_global_cleanup_warns_by_name_and_handles_damaged_status(task, capsys):
+    record, directory, root = task
+    write_json(directory / "status.json", {"status": "TRANSCRIBING"})
+    write_json(root / "damaged" / "status.json", [])
+    write_json(root / "damaged" / "source.json", {"kind": "material", "platform": "xiaohongshu"})
+    prompts = ScriptedPrompts([False])
+    with mock.patch("app.utils.task_manifest.cleanup_all_files") as cleanup:
+        cli._wizard_data_cleanup_all(prompts)
+    cleanup.assert_not_called()
+    output = capsys.readouterr().out
+    assert record["title"] in output and "小红书 · 准备素材" in output
+    assert prompts.confirmations[0][1] is False
+
+
+@pytest.mark.parametrize("failure", ["errors", "index_error", "manifest_error"])
+def test_cleanup_incomplete_does_not_claim_success(task, capsys, failure):
+    prompts = ScriptedPrompts(["demo", True, True])
+    with mock.patch("app.utils.task_manifest.cleanup_task_files", return_value={failure: "failed"}):
+        cli._wizard_data_cleanup_one(prompts)
+    output = capsys.readouterr().out
+    assert "视频学习笔记" in output and "未完全清理" in output and "✓ 已清理" not in output
+
+
+def test_cleanup_confirms_title_and_uses_exact_selected_id(task, monkeypatch, capsys):
+    record, _, _ = task
+    other = dict(record, task_id="other-id-12345678", status="SUCCESS")
+    monkeypatch.setattr("app.db.video_task_dao.list_tasks", lambda: [record, other])
+    clean = ScriptedPrompts([other["task_id"], False, True])
+    with mock.patch("app.utils.task_manifest.cleanup_task_files", return_value={"deleted": []}) as cleanup:
+        cli._wizard_data_cleanup_one(clean)
+    cleanup.assert_called_once_with(other["task_id"], include_note=False)
+    assert len(clean.confirmations) == 2
+    assert all("视频学习笔记" in message and not default for message, default in clean.confirmations)
+    out = capsys.readouterr().out
+    assert "other-id" in out and "已清理「视频学习笔记」" in out
+
+
+@pytest.mark.parametrize("include_note", [False, True])
+def test_cleanup_same_title_and_id_prefix_only_changes_selected_task(
+    tmp_path, monkeypatch, include_note, request
+):
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from app.db import video_task_dao
+    from app.db.models.video_tasks import VideoTask
+
+    root = tmp_path / "note_results"
+    monkeypatch.setenv("VIDEONOTE_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("NOTE_OUTPUT_DIR", str(root))
+    engine = create_engine("sqlite://")
+    request.addfinalizer(engine.dispose)
+    VideoTask.__table__.create(engine)
+    monkeypatch.setattr("app.db.engine.SessionLocal", sessionmaker(bind=engine))
+    first, second = "abc123450001", "abc123450002"
+    for tid in (first, second):
+        directory = root / tid
+        video_task_dao.insert_video_task(tid, "local", tid, "课程回放", "SUCCESS")
+        write_json(directory / "status.json", {"status": "SUCCESS"})
+        write_json(directory / "gen" / "transcript.json", {"full_text": tid})
+        (directory / "gen" / "note.md").write_text(tid, encoding="utf-8")
+        (directory / "raw").mkdir()
+        (directory / "raw" / "video.mp4").write_bytes(tid.encode())
+
+    def contents(tid):
+        return {p.name: p.read_bytes() for p in (root / tid).rglob("*") if p.is_file()}
+
+    before = contents(first)
+    prompts = ScriptedPrompts([second, include_note, True])
+    monkeypatch.setattr(cli, "_press_any_key", lambda: None)
+    cli._wizard_data_cleanup_one(prompts)
+    assert contents(first) == before
+    remaining = {row["task_id"] for row in video_task_dao.list_tasks()}
+    if include_note:
+        assert remaining == {first}
+        assert not (root / second).exists()
+    else:
+        assert remaining == {first, second}
+        assert set(contents(second)) == {"status.json", "note.md"}
+        assert contents(second)["note.md"] == second.encode()
 
 
 def test_material_task_explains_agent_note_and_shows_comments(task, capsys):
@@ -156,6 +325,26 @@ def test_empty_task_list_returns_without_prompt(task, capsys, monkeypatch):
     monkeypatch.setattr("app.db.video_task_dao.list_tasks", lambda: [])
     cli._wizard_data_list(ScriptedPrompts([]))
     assert "暂无任务记录" in capsys.readouterr().out
+
+
+def test_fresh_setup_can_browse_and_clean_before_mcp_first_runs(tmp_path):
+    """A shared pytest process has already imported the task model, hiding startup omissions."""
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    data = tmp_path / "data"
+    env = dict(os.environ, HOME=str(tmp_path), USERPROFILE=str(tmp_path), PYTHONUTF8="1",
+               VIDEONOTE_DATA_DIR=str(data), VIDEONOTE_CONFIG_DIR=str(data / "config"),
+               NOTE_OUTPUT_DIR=str(data / "note_results"), DATABASE_URL=f"sqlite:///{data / 'fresh.db'}")
+    result = subprocess.run(
+        [sys.executable, "-m", "videonote_mcp", "setup", "--plain"],
+        cwd=Path(__file__).resolve().parents[1], env=env, input="6\n1\n\n2\n\n4\n8\n",
+        capture_output=True, encoding="utf-8", timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.count("暂无任务记录") == 2
 
 
 def test_plain_text_browsing_supports_details(task, capsys, monkeypatch):

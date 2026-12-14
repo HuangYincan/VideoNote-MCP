@@ -464,14 +464,6 @@ def _wizard_about(inq=None) -> None:
         return
 
 
-_COOKIE_LABELS = {
-    "bilibili": "B 站",
-    "youtube": "YouTube",
-    "douyin": "抖音",
-    "kuaishou": "快手",
-    "xiaoyuzhou": "小宇宙",
-    "xiaohongshu": "小红书",
-}
 _COOKIE_PLATFORMS = ("bilibili", "youtube", "xiaohongshu", "douyin", "kuaishou", "xiaoyuzhou")
 # Only the YouTube extractor consumes a saved browser preference.
 _BROWSER_COOKIE_PLATFORMS = ("youtube",)
@@ -490,7 +482,9 @@ def _cookie_status_text(cookie_mgr, platform: str) -> str:
 
 
 def _cookie_platform_name(platform: str) -> str:
-    return _COOKIE_LABELS.get(platform, platform)
+    from videonote_mcp.task_details import PLATFORM_LABELS
+
+    return PLATFORM_LABELS.get(platform, platform)
 
 
 def _llm_status_text():
@@ -1563,11 +1557,60 @@ def _wizard_data(inq) -> None:
         return
 
 
+def _task_references(task_ids):
+    """The first eight characters suffice unless two records share a prefix."""
+    from collections import Counter
+
+    ids = [tid for tid in task_ids if isinstance(tid, str)]
+    prefixes = Counter(tid[:8] for tid in ids)
+    return {tid: tid[:8] if prefixes[tid[:8]] == 1 else tid for tid in ids}
+
+
+def _task_choices(tasks):
+    """Use the same title and status for browsing and cleanup. The value is always the full ID."""
+    from app.utils.task_manifest import get_note_dir
+    from videonote_mcp.task_details import (
+        PLATFORM_LABELS,
+        status_label,
+        task_display_title,
+    )
+
+    root = get_note_dir()
+    references = _task_references(t.get("task_id") for t in tasks)
+    choices, labels = [], {}
+    for task in tasks:
+        tid = task.get("task_id")
+        try:
+            title = task_display_title(task, root)
+        except ValueError:
+            continue
+        status = status_label(_task_state(task, root))
+        created = (task.get("created_at") or "")[:16].replace("T", " ")
+        short_id = references[tid]
+        platform = PLATFORM_LABELS.get(task.get("platform"), "")
+        reference = " · ".join(filter(None, (platform, created, f"ID {short_id}")))
+        labels[tid] = (title, reference)
+        if active_dashboard():
+            detail = " · ".join(filter(None, (status, created)))
+            hint = f"{platform} · ID {short_id}" if platform and len(short_id) <= 8 else f"ID {short_id}"
+            choices.append({"name": title, "detail": detail, "hint": hint, "value": tid, "min_width": 32})
+        else:
+            choices.append({"name": f"{title}  [{status}]  {reference}", "value": tid})
+    if len(choices) != len(tasks):
+        ui_print("⚠ 已略过标识无效的任务记录。", file=sys.stdout)
+    return choices, labels
+
+
+def _task_state(task, root):
+    state = read_task_status(root / task["task_id"]).strip().upper()
+    if state == "UNKNOWN":
+        state = str(task.get("status") or "").strip().upper()
+    return state or "UNKNOWN"
+
+
 def _wizard_data_list(inq) -> None:
     """Browse tasks and return to the same list after viewing a task."""
     from app.db.video_task_dao import list_tasks as _list
-    from app.utils.task_manifest import get_note_dir
-    from videonote_mcp.task_details import status_label
 
     current = None
     try:
@@ -1578,30 +1621,19 @@ def _wizard_data_list(inq) -> None:
                 ui_print(f"{_DIM}暂无任务记录（尚未生成过笔记/素材）{_RESET}", file=sys.stdout)
                 _press_any_key()
                 return
-            choices = []
-            for task in tasks:
-                tid = task["task_id"]
-                try:
-                    state = read_task_status(get_note_dir() / validate_task_id(tid))
-                except ValueError:
-                    state = "UNKNOWN"
-                if state == "UNKNOWN":
-                    state = task.get("status") or "UNKNOWN"
-                title = (task.get("title") or "（无标题）")[:50]
-                created = (task.get("created_at") or "")[:16].replace("T", " ")
-                choices.append({"name": f"[{status_label(state)}] {title}  · {created}  · {tid[:8]}", "value": tid})
+            choices, labels = _task_choices(tasks)
             choices.extend([
                 menu_action("刷新", "refresh", hint="重新读取任务列表和处理进度。"),
                 menu_action("返回", "back"),
             ])
-            ui_print(f"{_DIM}共 {len(tasks)} 个任务 · 回车查看笔记、原始来源和素材{_RESET}", file=sys.stdout)
+            ui_print(f"{_DIM}共 {len(labels)} 个任务 · 回车查看笔记、原始来源和素材{_RESET}", file=sys.stdout)
             pick = _task_select(inq, "选择任务", choices, default=current)
             current = pick
             if pick == "back":
                 return
             if pick == "refresh":
                 continue
-            task = next((task for task in tasks if task["task_id"] == pick), None)
+            task = next((task for task in tasks if task.get("task_id") == pick), None)
             if task:
                 try:
                     _wizard_task_detail(inq, task)
@@ -1766,85 +1798,74 @@ def _list_running_tasks() -> List[str]:
     进程被杀会残留中间状态——调用方须二次确认后才能清理（交互式 CLI 允许用户
     判断后强清，与 MCP 的硬拒绝区别于此）。
     """
-    import glob
-
     from app.utils.task_manifest import get_note_dir
 
-    running = []
-    for sp in glob.glob(str(get_note_dir() / "*" / "status.json")):
-        try:
-            data = json.loads(Path(sp).read_text(encoding="utf-8"))
-        except Exception:
-            continue
-        st = str(data.get("status") or "").upper()
-        if st not in _TERMINAL_STATUSES:
-            running.append(Path(sp).parent.name)
-    return sorted(running)
+    return sorted(
+        path.parent.name for path in get_note_dir().glob("*/status.json")
+        if read_task_status(path.parent).strip().upper() not in _TERMINAL_STATUSES
+    )
 
 
 def _wizard_data_cleanup_one(inq) -> None:
     """选一个任务 → 确认清理（默认保留最终笔记）。"""
     from app.db.video_task_dao import list_tasks as _list
-    from app.utils.task_manifest import cleanup_task_files, list_task_files
+    from app.utils.task_manifest import (
+        cleanup_task_files,
+        get_note_dir,
+        list_task_files,
+    )
+    from videonote_mcp.task_details import status_label
 
     tasks = _list()
+    _show_header("清理任务")
     if not tasks:
         ui_print(f"{_DIM}暂无任务记录{_RESET}", file=sys.stdout)
         _press_any_key()
         return
-    choices = []
-    for t in tasks:
-        title = (t.get("title") or "（无标题）")[:40]
-        status = t.get("status") or ""
-        choices.append(
-            {"name": f"{t['task_id'][:8]}  [{status[:8]}]  {title}", "value": t["task_id"]}
-        )
+    choices, labels = _task_choices(tasks)
     choices.append(menu_action("取消", "back"))
     tid = inq.select(message="选择要清理的任务", choices=choices, keybindings=_KB).execute()
-    if tid == "back":
+    if tid == "back" or tid not in labels:
         return
 
+    title, reference = labels[tid]
+    _show_header("清理任务")
+    ui_print(reference, file=sys.stdout)
     files = list_task_files(tid)
-    ui_print(f"{_DIM}该任务占用：{len(files.get('existing', []))} 个文件/目录{_RESET}", file=sys.stdout)
+    ui_print(f"{_DIM}文件和目录共 {len(files.get('existing', []))} 项{_RESET}", file=sys.stdout)
+
+    def confirm(message, yes, no="取消"):
+        # Keep the same safe default in the dashboard and the yes/no text prompt.
+        if active_dashboard():
+            buttons = [menu_action(yes, True, warning=True), menu_action(no, False)]
+            return inq.confirm(message=message, default=False, choices=buttons).execute()
+        if no != "取消":
+            message += f"选「否」{no}。"
+        return inq.confirm(message=message, default=False, keybindings=_KB).execute()
+
     # 运行中任务守卫（#122 A6，与 MCP cleanup 单任务模式的拒绝行为对齐）：
     # 直接清理会删掉下载器/转写器正在写的目录。CLI 看不到 MCP 内存状态，
     # 以磁盘 status.json 为准；非终态要求用户显式确认（可能被 MCP 进程占用）。
-    _task_status = ""
-    try:
-        from app.utils.task_manifest import get_note_dir
-
-        _task_status = str(
-            json.loads((get_note_dir() / str(tid) / "status.json").read_text(encoding="utf-8")).get("status", "")
-        ).upper()
-    except Exception:
-        pass
-    if _task_status and _task_status not in _TERMINAL_STATUSES:
-        if not inq.confirm(
-            message=f"任务 {tid[:8]} 状态为 {_task_status}（可能仍在运行）——确认清理？",
-            default=False,
-            keybindings=_KB,
-        ).execute():
-            ui_print(f"{_YELLOW}已取消清理（任务仍在运行）{_RESET}", file=sys.stdout)
+    selected = next(task for task in tasks if task.get("task_id") == tid)
+    state = _task_state(selected, get_note_dir())
+    if state not in _TERMINAL_STATUSES:
+        if not confirm(f"「{title}」{status_label(state)}，可能仍在运行。继续清理？", "继续清理"):
+            ui_print(f"{_YELLOW}已取消清理，任务可能仍在运行。{_RESET}", file=sys.stdout)
             _press_any_key()
             return
-    include_note = inq.confirm(
-        message="连最终笔记一起删？选「否」保留笔记。",
-        default=False,
-        keybindings=_KB,
-    ).execute()
-    if not inq.confirm(
-        message=f"确认清理任务 {tid[:8]}？{'（连笔记）' if include_note else '（保留笔记）'}",
-        default=False,
-        keybindings=_KB,
-    ).execute():
+    include_note = confirm(f"同时删除「{title}」的笔记和任务记录？", "删除整条任务", "仅清理素材")
+    scope = "删除任务目录、笔记和记录" if include_note else "仅清理临时素材，保留笔记和记录"
+    if not confirm(f"确认清理「{title}」？{scope}。", "确认删除" if include_note else "确认清理"):
         ui_print(f"{_YELLOW}已取消清理{_RESET}", file=sys.stdout)
         return
     r = cleanup_task_files(tid, include_note=include_note)
-    ui_print(
-        f"{_GREEN}✓ 已清理：删除 {len(r.get('deleted', []))} 项，"
-        f"笔记{'保留' if r.get('note_kept') else '已删'}{_RESET}",
-        file=sys.stdout,
-    )
+    if r.get("errors") or r.get("manifest_error") or r.get("index_error"):
+        ui_print(f"{_YELLOW}⚠「{title}」未完全清理，请检查任务文件和记录。{_RESET}", file=sys.stdout)
+    else:
+        kept = "已保留笔记和记录" if r.get("note_kept") else "已保留任务记录"
+        if include_note:
+            kept = "已删除任务记录"
+        ui_print(f"{_GREEN}✓ 已清理「{title}」 · 删除 {len(r.get('deleted', []))} 项，{kept}。{_RESET}", file=sys.stdout)
     for p in r.get("notes_kept_outside", []):
         ui_print(
             f"{_YELLOW}⚠ 数据目录外的便携笔记未删除（沙箱红线）：{p}{_RESET}",
@@ -1867,7 +1888,21 @@ def _wizard_data_cleanup_all(inq) -> None:
     # 运行中任务的目录一并删掉。CLI 看不到 MCP 内存状态，以磁盘 status.json 为准。
     running = _list_running_tasks()
     if running:
-        shown = ", ".join(t[:8] for t in running[:8])
+        from app.db.video_task_dao import list_tasks as _list
+        from app.utils.task_manifest import get_note_dir
+        from videonote_mcp.task_details import task_display_title
+
+        indexed = {task.get("task_id"): task for task in _list()}
+        references = _task_references(running)
+        root = get_note_dir()
+        names = []
+        for tid in running[:8]:
+            try:
+                name = task_display_title(indexed.get(tid, {"task_id": tid}), root)
+            except ValueError:
+                name = "未命名任务"
+            names.append(f"{name}（{references[tid]}）")
+        shown = "、".join(names)
         if len(running) > 8:
             shown += f" 等 {len(running)} 个"
         ui_print(

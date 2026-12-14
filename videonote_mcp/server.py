@@ -1921,7 +1921,8 @@ def list_tasks(limit: Optional[int] = None, offset: int = 0) -> str:
 
     - limit: 可选，最多返回条数（缺省全部）；offset: 可选，跳过条数（配合 limit 分页）。
     返回 [{task_id, title, status, summary, platform, created_at, note_dir}]——
-    Agent 据此枚举任务、按语义标题识别，无需预先知道 task_id。
+    向用户展示任务时，优先使用标题、状态和创建时间。同名任务可用来源平台和
+    短 ID 区分。后续查询及清理请始终传完整 task_id。
     """
     from app.db.video_task_dao import list_tasks as _list
 
@@ -1947,9 +1948,9 @@ def cleanup(
 ) -> str:
     """清理任务产物（合并自 cleanup_note / cleanup_all，#138）。
 
-    - task_id 非空 = 清理单个任务的中间产物（下载的视频/音频、转写、截图、临时文件、
-      dl 目录等）：include_note=True 时连最终笔记一起删（含 manifest 记录 + 全局索引
-      video_tasks 该任务记录，否则 list_tasks 出现 note_dir 悬空的任务）；
+    - task_id 非空时只清理选中任务。默认清理下载的音视频、转写和临时文件，
+      保留最终笔记、笔记截图和任务记录。include_note=True 会删除任务目录、
+      数据目录内已登记的便携笔记副本和对应索引记录。
     - task_id 为空 = 全局清理（类似恢复出厂）：清空 note_results / static/screenshots /
       static/cover / covers / note_cache 与 video_tasks 全局索引；include_config=True 时连
       config/（LLM key / cookie / 转写设置）一起清；include_models=True 时连 models/

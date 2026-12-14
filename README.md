@@ -190,6 +190,8 @@ flowchart TB
 
 ## 任务管理
 
+运行 `videonote setup`，在「任务管理」里按名称浏览或清理任务。遇到同名任务，可核对创建时间和底部的来源平台、短 ID。「仅清理素材」会保留笔记、笔记截图和任务记录。
+
 每任务一个文件夹 `note_results/{task_id}/`：`raw/`（下载媒体）+ `gen/`（转写/笔记/帧/导出）+ 控制文件；**全局任务索引**在 SQLite `video_tasks` 表（含语义标题）。`list_tasks` 枚举全部任务（按语义标题识别）、`cleanup(task_id, dry_run=True)` 先查后清、`cleanup` 按任务 / 全局清理（默认保留配置与模型）、`health_check` 检查 FFmpeg / 数据库 / whisper 就绪。
 
 ```mermaid

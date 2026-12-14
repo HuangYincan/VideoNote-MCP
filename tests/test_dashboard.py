@@ -1340,3 +1340,98 @@ def test_custom_login_cancel_and_empty_form_do_not_save(
     assert "登录信息" in visited[1][0]
     assert "未保存，请填写平台名称和 Cookie" in visited[4][2]
     assert not (tmp_path / "config" / "downloader.json").exists()
+
+
+@pytest.mark.parametrize(
+    "width,height", [(54, 18), (66, 18), (80, 24), (108, 26), (128, 32)]
+)
+def test_cleanup_cards_keep_title_first_and_short_id_in_hint(
+    terminal, monkeypatch, tmp_path, width, height
+):
+    monkeypatch.setenv("NOTE_OUTPUT_DIR", str(tmp_path))
+    tasks = [
+        dict(
+            task_id=f"{i:08x}abcdef",
+            title="课程 — 第 2 讲" if i < 2 else "课程" * 40,
+            status="SUCCESS",
+            platform="bilibili",
+            created_at="2026-12-14T10:15:21",
+        )
+        for i in range(6)
+    ]
+    monkeypatch.setattr("app.db.video_task_dao.list_tasks", lambda: tasks)
+    app = Mock()
+    monkeypatch.setattr("videonote_mcp.dashboard.get_app", lambda: app)
+
+    def inspect(screen):
+        assert screen.ui.section == "清理任务"
+        assert screen.primary == len(tasks)
+        for index, task in enumerate(tasks):
+            screen.index = index
+            rows = render(screen, width, height)
+            (selected,) = [
+                f for f in screen.render(width, height) if f[0] == "class:active"
+            ]
+            if index < 2:
+                assert selected[1].strip() == task["title"]
+            else:
+                assert selected[1].strip().startswith("课程") and "…" in selected[1]
+            assert "已完成 · 2026-12-14 10:15" in "".join(rows)
+            assert "B 站" in rows[-2] and task["task_id"][:8] in rows[-2]
+            assert "取消" in rows[-4] and "Esc" in rows[-1]
+            selected[2](SimpleNamespace(event_type=MouseEventType.MOUSE_UP))
+            app.exit.assert_called_with(result=task["task_id"])
+        return "back"
+
+    monkeypatch.setattr(Screen, "run", inspect)
+    with terminal_ui.interactive_ui() as view:
+        cli._wizard_data_cleanup_one(view)
+
+
+@pytest.mark.parametrize("delete_note", [False, True])
+def test_cleanup_confirmation_disambiguates_same_title_and_prefix(
+    terminal, monkeypatch, tmp_path, delete_note
+):
+    pipe, _ = terminal
+    monkeypatch.setenv("NOTE_OUTPUT_DIR", str(tmp_path))
+    tasks = [
+        dict(task_id="abcd1234" + suffix, title="同名任务", status="SUCCESS")
+        for suffix in ("1111", "2222")
+    ]
+    monkeypatch.setattr("app.db.video_task_dao.list_tasks", lambda: tasks)
+    cleanup = Mock()
+    monkeypatch.setattr("app.utils.task_manifest.cleanup_task_files", cleanup)
+    scope_keys = LEFT + ENTER if delete_note else ENTER
+    visited = drive_screens(monkeypatch, pipe, [DOWN + ENTER, scope_keys, ENTER])
+    with terminal_ui.interactive_ui() as view:
+        cli._wizard_data_cleanup_one(view)
+    for _, index, text in visited[1:]:
+        assert index == 1
+        assert (
+            "同名任务" in text and "abcd12342222" in text and "abcd12341111" not in text
+        )
+    assert "仅清理素材" in visited[1][2] and "删除整条任务" in visited[1][2]
+    assert "取消" in visited[2][2]
+    scope = "删除任务目录、笔记和记录" if delete_note else "保留笔记和记录"
+    assert scope in visited[2][2]
+    cleanup.assert_not_called()
+
+
+def test_cleanup_result_stays_on_task_and_does_not_repeat_on_parent(
+    terminal, monkeypatch, tmp_path
+):
+    pipe, _ = terminal
+    monkeypatch.setenv("NOTE_OUTPUT_DIR", str(tmp_path))
+    tasks = [dict(task_id="material1", title="素材课", status="SUCCESS")]
+    monkeypatch.setattr("app.db.video_task_dao.list_tasks", lambda: tasks)
+    cleanup = Mock(return_value={"deleted": ["raw"], "note_kept": False})
+    monkeypatch.setattr("app.utils.task_manifest.cleanup_task_files", cleanup)
+    visited = drive_screens(
+        monkeypatch, pipe, [RIGHT + ENTER, ENTER, ENTER, LEFT + ENTER, ENTER, ESC]
+    )
+    with terminal_ui.interactive_ui() as view:
+        cli._wizard_data(view)
+    cleanup.assert_called_once_with("material1", include_note=False)
+    assert "已清理「素材课」" in visited[-2][2]
+    assert "已保留任务记录" in visited[-2][2] and "笔记已删" not in visited[-2][2]
+    assert "浏览任务" in visited[-1][2] and "已清理" not in visited[-1][2]
