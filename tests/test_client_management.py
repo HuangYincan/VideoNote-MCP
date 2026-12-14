@@ -227,7 +227,7 @@ def test_failed_client_save_keeps_registration_and_recoverable_archive(tmp_path,
     assert json.loads(management.archive_client(client, config).path.read_text())["entry"] == entry
 
 
-def test_management_left_returns_without_writes(tmp_path, config, entry, monkeypatch):
+def test_management_cancel_returns_without_writes(tmp_path, config, entry, monkeypatch):
     client, _ = json_client(tmp_path, entry)
     monkeypatch.setattr(management, "clients", lambda *_: [client])
     inq = inquirer()
@@ -243,7 +243,7 @@ def test_setup_install_reuses_installer_with_explicit_targets(tmp_path, config, 
     install = Mock(return_value=0)
     monkeypatch.setattr(installer, "main", install)
     inq = inquirer(["cursor", "codex"])
-    inq.select.return_value.execute.side_effect = ["install", "back", "back"]
+    inq.select.return_value.execute.side_effect = ["batch", "install", "back", "back"]
     management.wizard(config, inq)
     install.assert_called_once_with(["--yes", "--replace", "--asr", "keep", "--no-download",
                                     "--client", "cursor", "--client", "codex"])
@@ -257,22 +257,26 @@ def test_installer_can_select_multiple_detected_and_manual_targets(tmp_path, mon
     monkeypatch.setattr(terminal_ui, "prompts", lambda: inq)
     assert installer.choose_clients(candidates) == candidates
     choices = inq.checkbox.call_args_list[0].kwargs["choices"]
-    assert "已检测到" in choices[0]["name"] and choices[1]["value"] == "__manual__"
+    assert choices[0]["name"] == candidates[0].name and choices[1]["value"] == "__manual__"
     assert [item["value"] for item in inq.checkbox.call_args_list[1].kwargs["choices"]] == ["cursor"]
     assert not any(choice["enabled"] for choice in choices)
 
 
-@pytest.mark.parametrize("supported,answer,expected", [(True, "auto", "mlx-whisper"), (False, "cpu", "fast-whisper")])
+@pytest.mark.parametrize("supported,answer,expected", [(True, "auto", "mlx-whisper"), (False, "auto", "fast-whisper")])
 def test_asr_ui_recommends_supported_backend_and_selects_model(monkeypatch, supported, answer, expected):
     inq = inquirer()
     inq.select.return_value.execute.side_effect = [answer, "medium"]
     monkeypatch.setattr(terminal_ui, "prompts", lambda: inq)
+    from videonote_mcp.installer_profiles import ASR_ENV
+
+    for key in ASR_ENV:
+        monkeypatch.delenv(key, raising=False)
     hardware = Hardware("darwin" if supported else "linux", "arm64", supported, False, False, "test hardware")
     options = SimpleNamespace(asr=None, model=None)
     assert installer.choose_asr(options, hardware, {}, {}, True) == (expected, "medium", "cpu", False)
     choices = inq.select.call_args_list[0].kwargs["choices"]
-    assert any(choice["value"] == "mlx" for choice in choices) is supported
-    assert "自动推荐" in choices[0]["name"]
+    assert [choice["value"] for choice in choices] == (["auto", "cpu", "skip"] if supported else ["auto", "skip"])
+    assert choices[0]["name"].split() == (["自动推荐", "Apple", "GPU"] if supported else ["自动推荐", "CPU"])
 
 
 def test_installer_cancel_stops_before_runtime_or_registration(monkeypatch, tmp_path):
@@ -312,8 +316,8 @@ def test_real_checkbox_space_arrows_and_enter_select_multiple():
         ]) == ["claude-code", "codex"]
 
 
-@pytest.mark.parametrize("key", ["\x1b[D", "\x03"])
-def test_real_checkbox_left_and_control_c_cancel(key):
+@pytest.mark.parametrize("key", ["\x1b", "\x03"])
+def test_real_checkbox_escape_and_control_c_cancel(key):
     from prompt_toolkit.application import create_app_session
     from prompt_toolkit.input import create_pipe_input
     from prompt_toolkit.output import DummyOutput
@@ -322,3 +326,42 @@ def test_real_checkbox_left_and_control_c_cancel(key):
         pipe.send_text(key)
         with pytest.raises(KeyboardInterrupt):
             terminal_ui.checkbox("选择平台", [{"name": "Codex", "value": "codex", "enabled": True}])
+
+
+@pytest.mark.parametrize("key,text,expected", [
+    ("codex", '[plugins."videonote@local"]\nenabled=true', "插件管理"),
+    ("cursor", '{"mcpServers":{"videonote":{"command":"other","env":{"TOKEN":"secret"}}}}', "名称冲突"),
+    ("gemini-cli", '{"mcp":{"allowed":["other"]}}', "策略限制"),
+    ("cursor", '{"mcpServers": "secret"}', "配置待检查"),
+    ("opencode", '{"mcp":{}}', "配置待检查"),
+])
+def test_agent_card_prioritizes_status_and_protects_unmanaged_configs(
+        tmp_path, config, monkeypatch, capsys, key, text, expected):
+    client = Client(key, tmp_path / key, detected=True, detected_by="cli",
+                    issue="请指定 OPENCODE_CONFIG" if key == "opencode" else None)
+    client.path.write_text(text, encoding="utf-8")
+    monkeypatch.setattr(management, "clients", lambda *_: [client])
+    inq = inquirer()
+    inq.select.return_value.execute.side_effect = [key, "back", "back"]
+    management.wizard(config, inq)
+    overview, details, _ = (call.kwargs["choices"] for call in inq.select.call_args_list)
+    assert overview[0]["value"] == key and expected in overview[0]["name"]
+    assert {op["value"] for op in details} <= {"details", "back"}
+    assert "secret" not in capsys.readouterr().out
+    assert client.path.read_text(encoding="utf-8") == text
+    assert not config.exists() and not inq.confirm.called
+
+
+def test_policy_restricted_agent_not_offered_for_batch_enable(tmp_path, config, entry):
+    gemini, doc = json_client(tmp_path, entry, "gemini-cli")
+    doc["mcp"] = {"excluded": ["my-notes"]}
+    gemini.path.write_text(json.dumps(doc))
+    cursor, _ = json_client(tmp_path, entry, "cursor")
+    originals = [p.path.read_bytes() for p in (gemini, cursor)]
+    items = [management.inspect_registration(p, config) for p in (gemini, cursor)]
+    inq = inquirer(["cursor"])
+    assert items[0].display_status == "blocked"
+    management.manage_enabled(items, config, inq)
+    assert [c["value"] for c in inq.checkbox.call_args.kwargs["choices"]] == ["cursor"]
+    assert not inq.confirm.called
+    assert originals == [p.path.read_bytes() for p in (gemini, cursor)]

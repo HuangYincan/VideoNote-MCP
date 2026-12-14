@@ -113,6 +113,21 @@ class InspectYtdlpTest(unittest.TestCase):
         self.assertEqual(out["entries"][0]["url"], "https://www.youtube.com/watch?v=aaaaaaaaaaa")
         self.assertEqual(out["entries"][1]["title"], "ep2")
 
+    def test_watch_link_with_list_preserves_playlist_and_index(self):
+        url = "https://www.youtube.com/watch?v=bbbbbbbbbbb&list=PLxxx&index=2"
+        with mock.patch("yt_dlp.YoutubeDL") as ydl:
+            extract = ydl.return_value.__enter__.return_value.extract_info
+            extract.return_value = {
+                "_type": "playlist", "id": "PLxxx",
+                "entries": [{"id": "aaaaaaaaaaa"}, {"id": "bbbbbbbbbbb"}],
+            }
+            out = inspect_mod.inspect_video(url)
+        extract.assert_called_once_with(url, download=False)
+        self.assertFalse(ydl.call_args.args[0]["noplaylist"])
+        self.assertEqual(out["kind"], "multi")
+        self.assertEqual(out["current_p"], 2)
+        self.assertEqual(out["entries"][1]["url"], "https://www.youtube.com/watch?v=bbbbbbbbbbb")
+
     def test_single_video(self):
         info = {
             "id": "ccccccccccc",
@@ -121,24 +136,21 @@ class InspectYtdlpTest(unittest.TestCase):
             "webpage_url": "https://www.youtube.com/watch?v=ccccccccccc",
         }
 
-        class _YDL:
-            def __init__(self, opts):
-                pass
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *a):
-                return False
-
-            def extract_info(self, url, download=False):
-                return info
-
-        with mock.patch("yt_dlp.YoutubeDL", _YDL):
-            out = inspect_mod.inspect_video("https://youtu.be/ccccccccccc")
-        self.assertTrue(out["ok"])
-        self.assertEqual(out["kind"], "single")
-        self.assertEqual(out["entries"][0]["video_id"], "ccccccccccc")
+        for url in (info["webpage_url"], "https://youtu.be/ccccccccccc",
+                    "https://www.youtube.com/shorts/ccccccccccc"):
+            with self.subTest(url=url), mock.patch("yt_dlp.YoutubeDL") as ydl:
+                extract = ydl.return_value.__enter__.return_value.extract_info
+                extract.return_value = info
+                out = inspect_mod.inspect_video(url)
+                extract.assert_called_once_with(url, download=False)
+                self.assertTrue(ydl.call_args.args[0]["skip_download"])
+                self.assertTrue(out["ok"])
+                self.assertEqual(out["platform"], "youtube")
+                self.assertEqual(out["kind"], "single")
+                self.assertEqual(out["entries"], [{
+                    "p": 1, "title": "one", "duration": 33, "url": info["webpage_url"],
+                    "video_id": "ccccccccccc",
+                }])
 
     def test_local_passthrough(self):
         from videonote_mcp.server import DATA_DIR
@@ -206,6 +218,21 @@ class InspectCookieInjectionTest(unittest.TestCase):
         self.assertTrue(out["ok"])
         self.assertEqual(captured["opts"]["http_headers"], {"Cookie": "SESSDATA=abc"})
         self.assertNotIn("cookiefile", captured["opts"])  # 不再依赖 Netscape 临时文件
+
+    def test_youtube_preflight_respects_browser_preference_only_on_youtube(self):
+        captured, ydl_cls = self._capture_opts({"id": "c0000000000", "title": "t"})
+        with mock.patch("yt_dlp.YoutubeDL", ydl_cls), mock.patch(
+            "app.services.cookie_manager.CookieConfigManager.get_browser", return_value="chrome"
+        ), mock.patch(
+            "app.services.cookie_manager.CookieConfigManager.get", return_value="SID=ignored"
+        ):
+            out = inspect_mod.inspect_video("https://youtu.be/c0000000000")
+            self.assertTrue(out["ok"])
+            self.assertEqual(captured["opts"]["cookiesfrombrowser"], ("chrome",))
+            self.assertNotIn("http_headers", captured["opts"])
+            inspect_mod.inspect_video("https://example.com/video", platform="youtube")
+            self.assertNotIn("cookiesfrombrowser", captured["opts"])
+            self.assertNotIn("http_headers", captured["opts"])
 
     def test_no_cookie_no_http_headers(self):
         captured, ydl_cls = self._capture_opts(

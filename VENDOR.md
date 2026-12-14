@@ -85,7 +85,7 @@
 
 - `app/downloaders/base.py`、各平台 downloader/subtitle 与 `app/downloaders/common.py`：下载、字幕和流式/yt-dlp 调用接收 `cancel_event`；可控 ffmpeg/下载子进程可尽快退出，但第三方阻塞调用无法被线程外硬中断。
 - `app/services/note.py`、`app/services/pipeline.py`、`app/services/diarization.py`、`app/transcriber/base.py`、各转写器、`app/transcriber/audio_preprocess.py`、`app/utils/video_reader.py`：取消事件贯穿 ASR、预处理、ffmpeg、抽帧、说话人分离和后处理边界。B 站弹幕/评论 helper 的 `cancel_event` 由 #150 补齐，同步时不要覆盖。
-- `app/db/init_db.py`：兼容迁移仅限 SQLite；缺失 `video_tasks` 表时 helper 安全 no-op，迁移失败 re-raise。`app/db/*_dao.py` 的写失败 rollback 后 re-raise，`note.py` 的索引写入失败不能伪造 SUCCESS。
+- `app/db/init_db.py` 在 `create_all` 之前注册全部 ORM 表，确保单独启动配置向导时也能创建任务索引。兼容迁移仅限 SQLite，迁移函数遇到缺失的 `video_tasks` 表会直接返回，迁移失败则重新抛出异常。`app/db/*_dao.py` 的写失败 rollback 后 re-raise，`note.py` 的索引写入失败不能伪造 SUCCESS。
 - `app/utils/task_manifest.py`：模块级 `RLock` 只保护同一进程的读-改-写与删除；跨进程检查—删除 TOCTOU 仍是 P2，不得在同步时标成已完成。
 - `videonote_mcp/server.py`：普通 admission reservation、batch bypass、提交回滚及结构化清理诊断属于本地任务注册语义；`process_media` 仍为同步工具，不纳入任务注册表。
 
@@ -132,3 +132,15 @@ git -C /path/to/BiliNote rev-parse HEAD
 - `app/exceptions/task.py` / `app/services/pipeline.py`：新增轻量 `TranscriberRetiredError`（放共享异常模块，分块流水线无需为此加载整个 Whisper 引擎）；`_transcribe_with_preprocess` 在通用「单块失败跳过」之前显式透传它，避免缺块结果被当成功缓存写入任务/跨任务缓存。上游同步需人工合并。
 - `app/gpt/universal_gpt.py`：`_env_int` 改复用 `app/utils/env_checker.env_int`（原为本仓库 #127 分叉，语义不变）。
 - `videonote_mcp/config.py`：`OPENBLAS_NUM_THREADS=1`（setdefault，先于任何 numpy 导入）；`videonote_mcp/preheat.py`（本仓库新增）承载 Windows `VIDEONOTE_PREHEAT_TRANSCRIBER` 主线程预热（默认开，可关）的平台/开关判定与导入逻辑，`server.py` 只调用；抽出独立模块是因为 server 顶层 import 有启动副作用、无法在测试内直接验证该分支。
+
+## Agent 视频交付与片段读取分叉（v0.3.0）
+
+- `app/services/note.py`、`media_plan.py` 和 `video_analysis.py` 分离素材决策、Agent 视频交付与辅助分析。保留文字优先、显式预览、静音视频和取消行为，避免把独立模型失败后的画面转发给另一服务。
+- `app/services/segment_intent.py` 与 `segment_locator.py` 处理时间、步骤和题号，证据不足时保留候选。下载层的 `partial.py`、`bilibili_segment.py` 与 `storyboard.py` 处理受限范围读取、分 P 和进度条预览，禁止无确认的整片回退。
+- 抖音和小红书适配器、`douyin_page.py`、`share_cache.py`、`inspect.py` 与 `app/utils/` 的链接规整和脱敏共同支持分享文案、原始短链和短期元数据复用。合并上游变更时保留登录状态隔离与网络访问边界。
+- `app/video_providers/` 为本仓库维护的服务适配层，包括 WeMM 权重和设备探测、视频协议、图文与文字网关。配套的 `tools/wemm/` 是源码构建辅助文件，未捆绑模型权重或原生程序。
+- 快手原生预检、片段读取和下载共用作品编号及秒级时长。仅在固定的快手详情接口使用平台登录信息。短链跳转不携带登录信息，缓存按作品与账号区分。YouTube 预检与片段读取优先使用用户已配置的浏览器来源。
+
+## 模型客户端兼容性（v0.3.0）
+
+- `app/utils/openai_client.py` 通过 OpenAI SDK 导出的 `Timeout` 和 `DefaultHttpxClient` 构造请求，兼容使用 httpx 或 httpx2 的 SDK。上游同步时需保留代理设置、连接超时 10 秒、读写超时 300 秒及显式覆盖。只用仓库锁定的依赖无法复现 #81，需同时测试独立安装的 Wheel。

@@ -2,6 +2,8 @@
 
 import json
 import math
+import re
+import secrets
 import subprocess
 import tempfile
 from dataclasses import dataclass
@@ -89,15 +91,16 @@ def make_clip(
     cancel_event=None,
     *,
     compact=False,
+    audio_start=None,
 ) -> Streams:
     cmd = ["ffmpeg", "-nostdin", "-v", "error", "-y"]
-    for src in (video, audio):
+    for src, seek in ((video, start), (audio, audio_start if audio_start is not None else start)):
         if src:
             cmd += [
                 "-protocol_whitelist",
                 "file,pipe",
                 "-ss",
-                str(start),
+                str(seek),
                 "-i",
                 str(src.resolve()),
             ]
@@ -159,6 +162,8 @@ def analyze_video(
     interval=None,
     question="",
     cancel_event=None,
+    source_offset=0.0,
+    audio_offset=0.0,
 ) -> dict:
     """Keep completed observations on partial failure. Never label an uninspected range as seen."""
     info = probe(video)
@@ -174,9 +179,9 @@ def analyze_video(
         audio = Path(audio_path)
     if interval:
         start, end = interval
-        if start >= info.duration:
+        if start >= source_offset + info.duration:
             raise ValueError("请求时间超出视频时长")
-        ranges = [(start, min(end, info.duration))]
+        ranges = [(start, min(end, source_offset + info.duration))]
     else:
         ranges = windows(info.duration, cues, limit=6 if sample else None)
     provider = create_provider(settings)
@@ -195,11 +200,12 @@ def analyze_video(
                 clip = make_clip(
                     video,
                     audio,
-                    start,
-                    end,
+                    max(0, start - source_offset),
+                    end - source_offset,
                     path,
                     cancel_event,
                     compact=settings.deployment == "gemini",
+                    audio_start=max(0, start - audio_offset),
                 )
                 check_cancel(cancel_event)
                 answer = provider.analyze(
@@ -220,22 +226,31 @@ def analyze_video(
     return result
 
 
-def test_connection(settings: VideoSettings) -> str | None:
+def _check_test_code(answer: str, code: str) -> None:
+    if re.findall(r"\d+", answer) != [code]:
+        raise RuntimeError("服务已响应，但未正确返回测试口令。请检查文字模型设置。")
+
+
+def test_connection(settings: VideoSettings, *, cancel_event=None) -> str | None:
     """Check the actual video payload without sending user content."""
+    check_cancel(cancel_event)
+    colors = {"red": "红", "green": "绿", "blue": "蓝", "yellow": "黄"}
     if settings.gateway:
         import io
-        import secrets
 
         from PIL import Image
 
         from app.video_providers.gateway import Gateway
 
         gateway = Gateway(settings)
+        code = str(1000 + secrets.randbelow(9000))
+        transcript = f"测试口令是 {code}。"
         if settings.text_only:
-            gateway.ask([], "测试口令是 138。", "请重复测试口令")
+            answer, _ = gateway.ask([], transcript, "只回复数字口令。", cancel_event=cancel_event)
+            check_cancel(cancel_event)
+            _check_test_code(answer, code)
             return settings.protocol
         # A 200 alone does not establish that the upstream actually read images.
-        colors = {"red": "红", "green": "绿", "blue": "蓝", "yellow": "黄"}
         expected = [secrets.choice(list(colors)) for _ in range(4)]
         picture = Image.new("RGB", (480, 120))
         for i, color in enumerate(expected):
@@ -244,10 +259,13 @@ def test_connection(settings: VideoSettings) -> str | None:
         picture.save(buf, format="JPEG")
         answer, kind = gateway.ask(
             [buf.getvalue()],
-            "这是一段合成的测试文字。" if gateway.auto else "",
-            "从左到右依次写出四个等宽色块的颜色，只输出四个汉字，可重复。",
+            transcript if gateway.auto else "",
+            "从左到右依次写出四个等宽色块的颜色，只输出四个汉字，可重复。没有收到图片时只回复转写中的数字口令。",
+            cancel_event=cancel_event,
         )
+        check_cancel(cancel_event)
         if kind == "text":
+            _check_test_code(answer, code)
             return "responses_text" if gateway.responses else "text"
         if "".join(c for c in answer if c in colors.values()) != "".join(
             colors[c] for c in expected
@@ -256,6 +274,7 @@ def test_connection(settings: VideoSettings) -> str | None:
         return "responses" if gateway.responses else "frames"
     with tempfile.TemporaryDirectory(prefix="videonote_test_") as tmp:
         dest = Path(tmp) / "test.mp4"
+        first, last = secrets.SystemRandom().sample(list(colors), 2)
         run_ffmpeg_cancellable(
             [
                 "ffmpeg",
@@ -265,11 +284,11 @@ def test_connection(settings: VideoSettings) -> str | None:
                 "-f",
                 "lavfi",
                 "-i",
-                "color=blue:s=320x240:d=2",
+                f"color={first}:s=320x240:d=2[a];color={last}:s=320x240:d=2[b];[a][b]concat=n=2:v=1:a=0",
                 "-f",
                 "lavfi",
                 "-i",
-                "sine=frequency=440:duration=2",
+                "sine=frequency=440:duration=4",
                 "-c:v",
                 "libx264",
                 "-c:a",
@@ -279,10 +298,21 @@ def test_connection(settings: VideoSettings) -> str | None:
             output_path=str(dest),
             require_nonzero=True,
             timeout=20,
+            cancel_event=cancel_event,
         )
-        create_provider(settings).analyze(
-            dest.read_bytes(), has_audio=True, question="画面是什么颜色？"
+        check_cancel(cancel_event)
+        provider = create_provider(settings)
+        answer = provider.analyze(
+            dest.read_bytes(), has_audio=True,
+            question="视频先后出现两种纯色。请按时间顺序回答开头和结尾各是什么颜色，只输出两个表示颜色的汉字。",
+            cancel_event=cancel_event,
         )
+        check_cancel(cancel_event)
+        names = re.findall(r"[红绿蓝黄]|\b(?:red|green|blue|yellow)\b", answer.lower())
+        if [colors.get(name, name) for name in names] != [colors[first], colors[last]]:
+            raise RuntimeError("服务已响应，但未正确识别视频中的颜色变化。请检查模型和视频协议。")
+        if settings.deployment == "native":
+            return provider.last_device
 
 
 def _gateway_frames(
@@ -334,6 +364,7 @@ def analyze_gateway(
     sample=False,
     cues=(),
     cancel_event=None,
+    source_offset=0.0,
 ):
     """Keep transcript-only answers out of the visual evidence array."""
     from app.video_providers.gateway import Gateway, RequestRejected
@@ -380,7 +411,7 @@ def analyze_gateway(
             if not gateway.text_only:
                 with tempfile.TemporaryDirectory(prefix="videonote_frames_") as folder:
                     images = _gateway_frames(
-                        video, start, end, Path(folder), cancel_event
+                        video, max(0, start-source_offset), end-source_offset, Path(folder), cancel_event
                     )
             if gateway.text_only and not text.strip():
                 continue

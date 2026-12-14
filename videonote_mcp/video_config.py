@@ -30,6 +30,7 @@ def video_settings(config: dict) -> VideoSettings:
             "gguf",
             model=config.get("video_native_model", "2B"),
             weights_dir=config.get("video_native_dir", ""),
+            device=config.get("video_native_device", "auto"),
         )
     if deployment == "gemini":
         return VideoSettings(

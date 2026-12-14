@@ -5,15 +5,22 @@ import json
 import re
 from pathlib import Path
 
+from app.utils.local_paths import coerce_local_path
 from videonote_mcp.task_artifacts import read_transcript, validate_task_id
 
 STATUS_LABELS = {
     "PENDING": "排队中", "PARSING": "解析来源", "DOWNLOADING": "下载中",
     "TRANSCRIBING": "转写中", "SUMMARIZING": "生成笔记", "FORMATTING": "排版中",
     "SAVING": "保存中", "SUCCESS": "已完成", "FAILED": "失败",
-    "CANCELLED": "已取消", "UNKNOWN": "状态未知",
+    "CANCELLED": "已取消", "UNKNOWN": "状态未知", "ANALYZING": "分析中",
+    "INITIALIZING": "准备中", "CANCELLING": "取消中",
 }
-KIND_LABELS = {"note": "生成笔记", "material": "准备素材", "transcript": "转写", "download": "下载媒体"}
+KIND_LABELS = {"note": "生成笔记", "material": "准备素材", "transcript": "转写",
+               "download": "下载媒体", "segment": "片段回看"}
+PLATFORM_LABELS = {
+    "bilibili": "B 站", "youtube": "YouTube", "douyin": "抖音", "tiktok": "TikTok",
+    "kuaishou": "快手", "xiaoyuzhou": "小宇宙", "xiaohongshu": "小红书", "local": "本地文件",
+}
 
 
 def status_label(status: str) -> str:
@@ -35,6 +42,89 @@ def _read_object(path: Path, warnings: list[str]) -> dict:
 
 def _text(value) -> str:
     return value if isinstance(value, str) else ""
+
+
+def _title_text(value, task: dict) -> str:
+    """Ignore submission placeholders. Local video IDs can be real file names."""
+    title = " ".join(_text(value).split())
+    title = "".join(c for c in title if c.isprintable()).strip()
+    tid = _text(task.get("task_id"))
+    platform = _text(task.get("platform")).lower()
+    if (not title or title in (tid, tid[:8], "无标题", "（无标题）")
+            or title.lower() in (platform, "generic") or "://" in title
+            or (platform != "local" and title == task.get("video_id"))):
+        return ""
+    return title
+
+
+def _read_prefix(path: Path, limit: int) -> bytes:
+    """Look for a legacy title without scanning folders or loading full transcripts."""
+    try:
+        if path.is_symlink() or not path.is_file():
+            return b""
+        with path.open("rb") as stream:
+            return stream.read(limit)
+    except OSError:
+        return b""
+
+
+def _small_metadata(path: Path) -> dict:
+    # Material results store the title before the potentially very large transcript.
+    # Accept complete leading fields only if we deliberately truncated the input.
+    from pydantic_core import from_json
+
+    limit = 64 * 1024
+    raw = _read_prefix(path, limit + 1)
+    if not raw:
+        return {}
+    try:
+        data = from_json(raw[:limit], allow_partial=len(raw) > limit, cache_strings=False)
+        return data if isinstance(data, dict) else {}
+    except (ValueError, RecursionError):
+        return {}
+
+
+def task_display_title(task: dict, output_root: Path) -> str:
+    """Resolve list labels using the index first, with bounded reads for legacy rows."""
+    tid = task.get("task_id")
+    if validate_task_id(tid) != tid:
+        raise ValueError("非法 task_id")
+    title = _title_text(task.get("title"), task)
+    if title:
+        return title
+    directory = output_root / tid
+    gen = directory / "gen"
+    if directory.is_symlink():
+        return "未命名任务"
+    markdown, audio = "", {}
+    if not gen.is_symlink():
+        markdown = _read_prefix(gen / "note.md", 4096).decode("utf-8-sig", errors="ignore")
+        audio = _small_metadata(gen / "audio.json")
+    return _artifact_title(task, markdown, audio, _small_metadata(directory / "result.json"),
+                           _small_metadata(directory / "source.json"))
+
+
+def _artifact_title(task: dict, markdown: str, audio: dict, result: dict, source: dict) -> str:
+    heading = re.search(r"^[ \t]*#[ \t]+(.+)$", markdown or _text(result.get("markdown")), re.MULTILINE)
+    meta = result.get("audio_meta")
+    for candidate in (heading[1].strip(" #") if heading else "", audio.get("title"),
+                      result.get("title"), meta.get("title") if isinstance(meta, dict) else ""):
+        title = _title_text(candidate, task)
+        if title:
+            return title
+    platform = _text(source.get("platform") or task.get("platform")).lower()
+    origin = _text(source.get("input"))
+    if platform == "local" and origin and ("://" not in origin or origin.startswith("file://")):
+        try:
+            stem = coerce_local_path(origin.replace("\\", "/")).stem
+            title = _title_text(stem, task)
+            if title:
+                return title
+        except (ValueError, RuntimeError):
+            pass
+    kind = _text(source.get("kind") or result.get("kind"))
+    label = KIND_LABELS.get(kind, "未命名任务")
+    return f"{PLATFORM_LABELS[platform]} · {label}" if platform in PLATFORM_LABELS else label
 
 
 def _source_from_note(markdown: str) -> str:
@@ -60,7 +150,6 @@ def read_task_details(task: dict, output_root: Path) -> dict:
     Only known artifact fields are projected. Raw downloader metadata is never shown.
     Missing files are expected during execution and after keeping notes while cleaning.
     """
-    from app.utils.local_paths import coerce_local_path
     from app.utils.url_safety import public_replay_url
 
     task_id = validate_task_id(task.get("task_id"))
@@ -142,7 +231,7 @@ def read_task_details(task: dict, output_root: Path) -> dict:
 
     return {
         "task_id": task_id, "task_dir": task_dir,
-        "title": _text(task.get("title") or result.get("title") or audio.get("title")) or "（无标题）",
+        "title": _title_text(task.get("title"), task) or _artifact_title(task, markdown, audio, result, source),
         "status": _text(status.get("status")) or _text(task.get("status")) or "UNKNOWN",
         "status_from_index": not bool(_text(status.get("status"))),
         "message": _text(status.get("message")), "created_at": _text(task.get("created_at")),

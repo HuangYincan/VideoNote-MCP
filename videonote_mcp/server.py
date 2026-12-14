@@ -11,6 +11,7 @@
 import atexit
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -104,6 +105,7 @@ from app.db.model_dao import (
     get_models_by_provider,
 )
 from app.db.provider_dao import seed_default_providers
+from app.downloaders.share_cache import ShareCache
 from app.enmus.note_enums import DownloadQuality
 from app.enmus.task_status_enums import TaskStatus
 from app.exceptions.task import TaskCancelledError
@@ -117,6 +119,7 @@ from app.transcriber import model_download_state as dl_state
 from app.utils.local_paths import LocalPathPolicy
 from app.utils.local_paths import coerce_local_path as _coerce_local_path
 from app.utils.logger import get_logger
+from app.utils.media_source import share_url
 from app.utils.model_status import check_whisper_model_exists
 from app.utils.task_manifest import (
     cleanup_all_files,
@@ -285,6 +288,13 @@ _batch_ctx = threading.local()  # batch_generate_notes 内部批量提交的旁�
 _status_memory: Dict[str, dict] = {}
 # 内存快照上限（#123 A9）：持续写盘故障时快照只增不删会无界积累——超限按最旧淘汰
 _STATUS_MEMORY_MAX = 512
+# Signed share parameters never belong in source.json or public task results.
+_signed_shares = ShareCache(ttl=600, limit=32)
+
+
+def _share_key(task_id: str, public_url: str) -> bytes:
+    account = CookieConfigManager().get("xiaohongshu")
+    return _signed_shares.key(f"{task_id}\0{public_url}", account)
 
 
 def _exit_summary() -> None:
@@ -533,12 +543,15 @@ def _run_note_task(task_id: str, cancel_event: Optional[threading.Event] = None,
             folder = NOTE_OUTPUT_DIR / task_id
             _write_status(task_id, TaskStatus.DOWNLOADING, message="正在获取并核对片段")
             request = params.pop("segment")
-            payload = review(request, folder, cancel_event=cancel_event, **params)
+            payload = review(
+                request, folder, cancel_event=cancel_event,
+                progress=lambda phase, text: _write_status(task_id, phase, message=text), **params,
+            )
             payload["transcript_task_id"] = request.transcript_task_id
             _check_cancel(cancel_event)
             _atomic_write_json(folder / "result.json", payload)
             record_task_paths(task_id, [folder, folder / "result.json", folder / "status.json"], strict=True)
-            _write_status(task_id, TaskStatus.SUCCESS, message="完成", strict=True)
+            _write_status(task_id, TaskStatus.SUCCESS, message=payload.get("message", "完成"), strict=True)
             return
         generator = NoteGenerator()
         # MCP 的 SUCCESS 必须在 result.json 和 manifest 都落盘后发布，避免
@@ -600,7 +613,7 @@ def _run_note_task(task_id: str, cancel_event: Optional[threading.Event] = None,
         # result.json 写进任务文件夹（替代扁平 {task_id}.json）—— 原子写；
         # SUCCESS 延迟到 result.json 和 manifest 都落盘后，轮询不会看到半成品任务。
         _atomic_write_json(task_dir / "result.json", payload)
-        # 按「导出格式默认」自动导出纯格式（srt/vtt/json，确定性渲染）——尽力而为，失败不阻断。
+        # 按「自动导出」自动导出纯格式（srt/vtt/json，确定性渲染）——尽力而为，失败不阻断。
         # 导出产物会追加 manifest，因此必须先完成导出，再做一次严格清单持久化。
         exported = _auto_export_transcript(task_id, payload.get("transcript"))
         auto_export_paths = []
@@ -739,6 +752,13 @@ def _submit_registered_task(task_id: str, cancel_event: threading.Event, **param
     的批量语义。
     """
     bypass_guard = bool(getattr(_batch_ctx, "bypass_guard", False))
+    original_url = str(params.get("video_url") or "")
+    source_input = original_url
+    replay_key = None
+    if original_url.lower().startswith(("http://", "https://")):
+        source_input = public_replay_url(original_url)
+        if params.get("platform") == "xiaohongshu" and source_input != original_url:
+            replay_key = _share_key(task_id, source_input)
     with _tasks_lock:
         if not bypass_guard:
             active = _active_task_count_locked()
@@ -746,9 +766,6 @@ def _submit_registered_task(task_id: str, cancel_event: threading.Event, **param
                 raise _concurrency_error(active)
 
         # Persist the source before the worker starts, so queued/failed tasks remain understandable.
-        source_input = str(params.get("video_url") or "")
-        if source_input.startswith(("http://", "https://")):
-            source_input = public_replay_url(source_input)
         _atomic_write_json(NOTE_OUTPUT_DIR / task_id / "source.json", {
             "kind": "segment" if "segment" in params else "material" if params.get("material_only") else "note",
             "platform": params.get("platform") or "generic",
@@ -774,6 +791,8 @@ def _submit_registered_task(task_id: str, cancel_event: threading.Event, **param
             # 禁止属性写入，仍不阻断任务提交，running() 兼容计数会兜底。
             pass
         _task_futures[task_id] = future
+        if replay_key:
+            _signed_shares.put(replay_key, original_url)
         return future
 
 
@@ -949,7 +968,21 @@ _TRANSCRIPT_DEFAULT_SEGMENTS = 50
 # ---------- MCP 工具 ----------
 
 
-def _media_options(mode, visual, screenshot=False):
+def _task_video_settings(config, use_video_model, *, agent_can_view_video=True):
+    # A saved model is only a fallback. Do not load or validate it for agent handoff.
+    from app.video_providers import VideoSettings
+
+    if agent_can_view_video and not use_video_model:
+        return VideoSettings()
+    settings = video_settings(config)
+    if settings.deployment == "grid":
+        raise ValueError("尚未配置辅助视频模型。请运行 videonote setup → 视频理解 → 辅助模型，选择 WeMM、Gemini 或支持视频输入的服务。")
+    if not agent_can_view_video and settings.gateway:
+        raise ValueError("当前辅助协议只接收图文或字幕。请在 videonote setup → 视频理解 → 辅助模型选择 WeMM、Gemini 或支持 MP4 的视频协议。")
+    return settings
+
+
+def _media_options(mode, visual, screenshot=False, *, use_video_model=False, agent_can_view_video=True):
     config = get_app_config()
     mode = resolve_media_mode(config, mode)
     if mode == "speed" and (visual or screenshot):
@@ -959,8 +992,19 @@ def _media_options(mode, visual, screenshot=False):
     if mode == "auto" and visual is None:
         if _resolve_bool_config("video_understanding", "VIDEONOTE_VIDEO_UNDERSTANDING", False):
             visual = True
-    settings = None if mode == "speed" or (visual is False and not screenshot) else video_settings(config)
-    return {"media_mode": mode, "video_understanding": visual, "video_settings": settings}
+    options = {"media_mode": mode, "video_understanding": visual, "video_settings": None}
+    if mode == "speed" or (visual is False and not screenshot):
+        return options
+    if not agent_can_view_video:
+        # Auto may finish from captions alone. Resolve the captured profile
+        # only once the planner needs video, before downloading it.
+        def resolve_fallback():
+            return _task_video_settings(config, use_video_model, agent_can_view_video=False)
+
+        options["video_fallback"] = resolve_fallback
+    else:
+        options["video_settings"] = _task_video_settings(config, use_video_model)
+    return options
 
 
 @mcp.tool()
@@ -983,6 +1027,7 @@ def generate_note(
     comments_limit: Optional[int] = None,
     media_mode: Optional[Literal["auto", "speed", "quality"]] = None,
     intent: str = "",
+    use_video_model: bool = False,
 ) -> str:
     """提交一个视频链接/本地文件，用配置 LLM 异步生成 AI Markdown 笔记。
 
@@ -990,19 +1035,19 @@ def generate_note(
     默认路径是 prepare_note_material，由 Agent 自己写笔记。
 
     - media_mode: auto 按需获取画面（默认），speed 仅读字幕或缓存文字，quality 获取音视频。
-      视频引擎由本机配置，默认本地拼图，启用远程服务时按协议发送片段、抽帧与字幕或仅字幕。
-    - intent: 用户的任务目的，如“简要概括”“复现操作步骤”，供 auto 判断。结果含 media_decision 和 visual_analysis。
+    - use_video_model: 默认 false，由主 Agent 或笔记模型直接使用素材。仅在需要已配置的辅助模型时传 true，远程服务可能上传素材并收费。
+    - intent: 用户的任务目的，如“简要概括”“复现操作步骤”，供 auto 判断。局部问答请直接使用 inspect_video_segment。
     - video_url: 必填，B 站/YouTube/抖音/快手/小宇宙/小红书链接或本地文件路径；
     - platform: 可省略，自动识别；
     - quality: fast / medium / slow；
     - provider_id: LLM 供应商 id；省略时取 setup 已配默认模型的供应商，或唯一一个已填 key 的供应商；
     - model_name: 省略时取已配置的默认模型（setup 向导设置），否则取该供应商第一个可用模型；
     - format: 附加内容，如 ["toc","link","screenshot","summary"]；
-    - style: 输出风格（minimal 精简/detailed 详细/academic 学术/tutorial 教程/xiaohongshu 小红书/life_journal 生活向/task_oriented 任务导向/business 商业风格/meeting_minutes 会议纪要）；不传时用 setup ③ 配置的默认（默认 detailed）；显式传入始终覆盖；
+    - style: 输出风格（minimal 精简/detailed 详细/academic 学术/tutorial 教程/xiaohongshu 小红书/life_journal 生活向/task_oriented 任务导向/business 商业风格/meeting_minutes 会议纪要）；不传时用 setup「笔记与导出」 配置的默认（默认 detailed）；显式传入始终覆盖；
     - extras: 附加到 prompt 末尾的自定义指令（如自定义笔记风格要求）；内置风格用 style，自定义风格用 extras；
     - include_comments / comments_limit: 是否抓取 B 站弹幕+热门评论作为参考注入 prompt（仅 B 站视频生效）；不传时用 setup 默认（默认关 / 20 条）；显式传入始终覆盖；
     - video_understanding / video_interval / grid_size: 是否需要画面及拼图参数。省略时按素材策略判断，显式值覆盖默认；
-    - screenshot + format 含 "screenshot": 插入图片，产出便携笔记 note.md + Assets/（相对引用）；不传时用 setup ③ 配置的默认（默认关）；显式传入始终覆盖；
+    - screenshot + format 含 "screenshot": 插入图片，产出便携笔记 note.md + Assets/（相对引用）；不传时用 setup「笔记与导出」 配置的默认（默认关）；显式传入始终覆盖；
     - notes_dir: 便携笔记的输出目录（可选；缺省 VIDEONOTE_NOTES_DIR 环境变量，再缺省 note_results/{task_id}/；支持 file:// URI）。
       安全边界：数据目录内的笔记/本地视频路径始终允许；数据目录外默认拒绝（报错注明放行方式），
       设 VIDEONOTE_ALLOW_EXTERNAL_PATHS=1（或插件设置 allow_external_paths）后放行并只提示。
@@ -1015,6 +1060,7 @@ def generate_note(
     返回 {task_id, status, platform}。之后用 task(task_id) 轮询。SUCCESS 时 result.note_dir 指向 note.md 所在目录（{task_id}/gen/，
     指定 notes_dir 时另有 result.portable_note_dir 指向便携副本）。
     """
+    video_url = share_url(video_url)
     # 先做平台检测/handoff/本地校验——handoff 和「本地文件不存在」不需要 provider
     # （docs 审计 H 组：此前 provider 解析在前，unsupported 链接也会先撞 provider 报错）
     if platform is None:
@@ -1077,7 +1123,7 @@ def generate_note(
             f"如需指定默认模型，追加 `--default <model>`"
         )
 
-    # 视频理解默认：参数没传（None）时用 setup ③ 配置的默认（默认关 / 0→6s）；
+    # 视频理解默认：参数没传（None）时用 setup「视频理解」 配置的默认（默认关 / 0→6s）；
     # 显式传 False/0/具体秒数仍是显式值，覆盖默认
     if video_interval is None:
         video_interval = _resolve_int_config("video_interval", "VIDEONOTE_VIDEO_INTERVAL", 0)
@@ -1091,13 +1137,14 @@ def generate_note(
     # 显式 comments_limit=0（配 include_comments=True 想限 0 条）不能被 `or 20` 吞掉（#130 A2）
     comments_limit = _coerce_int(comments_limit if comments_limit is not None else 20, 20, clamp_min=1)  # 下限钳制
 
-    # 风格/截图默认：参数没传（None）时用 setup ③ 配置的默认（默认 detailed / 关）
+    # 风格/截图默认：参数没传（None）时用 setup「笔记与导出」 配置的默认（默认 detailed / 关）
     if style is None:
         style = get_app_config().get("default_style") or env_or("VIDEONOTE_DEFAULT_STYLE") or "detailed"
     if screenshot is None:
         screenshot = (resolve_media_mode(get_app_config(), media_mode) != "speed"
                       and _resolve_bool_config("default_screenshot", "VIDEONOTE_DEFAULT_SCREENSHOT", False))
-    media = _media_options(media_mode, video_understanding, screenshot or "screenshot" in (format or []))
+    media = _media_options(media_mode, video_understanding, screenshot or "screenshot" in (format or []),
+                           use_video_model=use_video_model)
 
     # 并发检查、预占和提交在 _submit_registered_task 的同一把锁内完成。
 
@@ -1165,17 +1212,22 @@ def prepare_note_material(
     comments_limit: Optional[int] = None,
     media_mode: Optional[Literal["auto", "speed", "quality"]] = None,
     intent: str = "",
+    use_video_model: bool = False,
+    agent_can_view_video: bool = True,
 ) -> str:
     """提交一个视频链接/本地文件，异步产出「素材包」：转写全文+分段、可选视频帧（file:// 图片）、
     可选 B 站弹幕/评论、音视频本地路径。不调用 LLM 总结，供 AGENT（Claude Code）读取素材自行写笔记。
 
     - media_mode: auto 按需获取画面（默认），speed 仅读字幕或缓存文字，quality 获取音视频。
-      视频引擎由本机配置，默认本地拼图，启用远程服务时按协议发送片段、抽帧与字幕或仅字幕。
-    - intent: 用户的任务目的，如“简要概括”“复现操作步骤”，供 auto 判断。结果含 media_decision 和 visual_analysis。
+    - agent_can_view_video: 只有能直接分析连续视频时才为 true。只能看图、抽帧或读文字时，首次调用就传 false，
+      需要画面时直接用支持视频输入的辅助模型。远程服务可能上传素材并收费，须符合用户授权。
+    - use_video_model: 用户指定辅助模型时传 true。仅需文字时用 speed。
+    - intent: auto 遇到具体时间点或第 N 步会转为片段任务（kind=segment），不会先下载整片。
     - video_url: 必填，B 站/YouTube/抖音/快手/小宇宙/小红书链接或本地文件路径；
     - platform: 可省略，自动识别；
-    - video_understanding / video_interval / grid_size: 是否抽帧 + 截帧间隔（秒）+ 网格大小
-      （如 [3,3]）。省略时自动判断。拼图见 result.frames，模型观察见 result.visual_analysis；
+    - 需要画面时默认把 video_path 交给能看视频的 Agent，不预先拼图。仅需抽帧预览时显式传
+      video_understanding=true，可设置 video_interval（秒）和 grid_size（如 [3,3]）。
+      拼图见 result.frames，模型观察见 result.visual_analysis；
     - include_comments / comments_limit: 是否抓取 B 站弹幕+热门评论（仅 B 站视频生效；默认关 / 20 条）。
 
     无需配置总结 LLM，视频服务可选。返回 {task_id, status: PENDING, kind: material}。
@@ -1186,6 +1238,13 @@ def prepare_note_material(
     调用 task(task_id, action="rename", title="语义任务名") 回写名称，再向用户交付。
     这是默认路径（当前对话 Agent 写笔记）。配置 LLM 后备请用 generate_note。
     """
+    from app.services.segment_intent import target
+
+    video_url = share_url(video_url)
+    if (intent and video_understanding is not False and resolve_media_mode(get_app_config(), media_mode) == "auto"
+            and target(intent)):
+        return inspect_video_segment(video_url=video_url, question=intent, use_video_model=use_video_model,
+                                     agent_can_view_video=agent_can_view_video)
     if platform is None:
         platform = _detect_platform(video_url)
     if platform == "unsupported":
@@ -1200,7 +1259,7 @@ def prepare_note_material(
     # SSRF 入口校验（#133 A1，与 generate_note 同口径）
     _guard_remote_url(video_url, platform)
 
-    # 视频理解（抽帧）默认：参数没传（None）时用 setup ③ 配置的默认（默认关 / 0→6s）；
+    # 视频理解（抽帧）默认：参数没传（None）时用 setup「视频理解」 配置的默认（默认关 / 0→6s）；
     # 显式传 False/0/具体秒数仍是显式值，覆盖默认
     if video_interval is None:
         video_interval = _resolve_int_config("video_interval", "VIDEONOTE_VIDEO_INTERVAL", 0)
@@ -1214,7 +1273,8 @@ def prepare_note_material(
     # 显式 comments_limit=0 不能被 `or 20` 吞掉（#130 A2）
     comments_limit = _coerce_int(comments_limit if comments_limit is not None else 20, 20, clamp_min=1)  # 下限钳制
 
-    media = _media_options(media_mode, video_understanding)
+    media = _media_options(media_mode, video_understanding, use_video_model=use_video_model,
+                           agent_can_view_video=agent_can_view_video)
     # 并发检查、预占和提交在 _submit_registered_task 的同一把锁内完成。
     _check_grid_size(grid_size)
 
@@ -1247,25 +1307,109 @@ def prepare_note_material(
 
 
 @mcp.tool()
-def inspect_video_segment(task_id: str, start: float, end: float, question: str = "") -> str:
-    """回看成功任务中的一段视频（秒，最长 60 秒）。返回新 task_id，使用 task 轮询。
+def inspect_video_segment(
+    task_id: str = "", start: Optional[float] = None, end: Optional[float] = None,
+    question: str = "", video_url: str = "", at: Optional[float] = None,
+    step: Optional[int] = None, allow_full_download: bool = False, locate_only: bool = False,
+    search_start: Optional[float] = None, search_end: Optional[float] = None,
+    use_video_model: bool = False,
+    agent_can_view_video: bool = True,
+) -> str:
+    """局部问答首选此工具。直接交 video_url 或已有成功 task_id，二选一，无需先做整片任务。
 
-    会在缺少视频时按原来源补取，可能下载整片。默认返回相对片段起点标时的拼图，
-    视频服务按协议接收片段、抽帧与字幕或仅字幕，并接收 question。不要在问题中包含凭证。
-    用户要求仅读字幕时不要调用。原任务保持不变，可用新 task_id 继续回看。
+    能直接分析连续视频时，使用自己的视频工具打开 clips[].path，片内 0 秒对应 clips[].start。
+    只能看图片、抽帧或读文字时，首次调用就传 agent_can_view_video=false，直接调用辅助视频模型。
+    无法打开已取回的视频时，传上次片段 task_id、原问题和 agent_can_view_video=false 复用片段。
+    不要先用拼图或单帧推断过程。用户明确指定辅助分析可传 use_video_model=true。
+    远程服务可能上传素材并收费，须符合用户授权。仅定位不调用视频模型。
+    at=97 查看第 1 分 37 秒前后各 5 秒；或给 start/end（秒，按每段最多 60 秒处理）；或 step=2
+    从已有转写/平台字幕定位第二步。也可仅给 question 如“告诉我第二步的操作过程”或“第二题第一小问”。
+    locate_only=true 仅定位并返回 evidence。字幕不足时检查章节、B 站预览图和有限的本地语音采样。
+    小红书、抖音、快手等可使用简介时间目录。各视频平台定位时可同时传 search_start 和 search_end（原片秒数）
+    缩小搜索范围。它们不表示最终回看区间。B 站分 P 用 ?p=N。B 站和 YouTube 的 play_url 可跳转到起点。
+    若 needs_time_range=true，核对 locator.candidates 和可用的 locator.preview_sheet 后提供 start/end。
+    返回新 task_id，轮询 task 并向用户汇报 stage/message/elapsed_secs。
+    result.needs_confirmation=true 表示尚未下载整片、等待用户决定。先告知耗时和空间风险，
+    仅在用户明确同意后使用该次返回的 task_id、原问题和 allow_full_download=true 重新提交，保留 agent_can_view_video。
+    仅要求字幕时不要使用此工具。不要在问题中包含凭证。
     """
+    from app.services.segment_intent import target
     from videonote_mcp.segment import SegmentRequest, load_source
 
-    parent = _validate_task_id(task_id)
-    if _read_task_status(parent) != "SUCCESS":
-        raise ValueError("仅能回看已成功的任务")
-    origin, platform, video, audio, original = load_source(NOTE_OUTPUT_DIR, parent, _guard_data_boundary)
-    request = SegmentRequest(parent, start, end, question, video, audio, original)
+    if len(question) > 2000:
+        raise ValueError("片段问题太长，最多 2000 字")
+    if bool(task_id) == bool(video_url):
+        raise ValueError("请提供 video_url 或 task_id，二选一")
+    parent = original = ""
+    video = audio = None
+    if task_id:
+        parent = _validate_task_id(task_id)
+        if _read_task_status(parent) != "SUCCESS":
+            raise ValueError("仅能回看已成功的任务")
+        origin, platform, video, audio, original = load_source(NOTE_OUTPUT_DIR, parent, _guard_data_boundary)
+        if platform == "xiaohongshu":
+            origin = _signed_shares.get(_share_key(parent, origin)) or origin
+    else:
+        origin = share_url(video_url)
+        platform = _detect_platform(origin)
+        if platform == "local":
+            video = _coerce_local_path(origin)
+            _guard_data_boundary(video, "本地视频路径")
+            if not video.is_file():
+                raise ValueError("本地文件不存在")
+            origin = str(video)
+        if platform == "xiaoyuzhou":
+            raise ValueError("纯音频来源没有画面")
     _guard_remote_url(origin, platform)
-    settings = video_settings(get_app_config())
+    exercise = None
+    search_range = None
+    if search_start is not None or search_end is not None:
+        if search_start is None or search_end is None or allow_full_download:
+            raise ValueError("定位时须同时指定 search_start 和 search_end，确认下载时沿用原范围")
+        search_range = (search_start, search_end)
+    if allow_full_download:
+        if not parent or any(x is not None for x in (start,end,at,step)):
+            raise ValueError("整片下载只能确认已有待确认任务，不可另指定来源或范围")
+        prior = json.loads((NOTE_OUTPUT_DIR / parent / "result.json").read_text(encoding="utf-8"))
+        if prior.get("kind") != "segment" or prior.get("needs_confirmation") is not True:
+            raise ValueError("该任务没有等待确认的整片下载")
+        start, end = prior["start"], prior["end"]
+        if prior.get("at") is not None:
+            at = prior["at"]
+            start = end = None
+        elif start is None and end is None:
+            ordinal = prior["ordinal"]
+            step = ordinal.get("step")
+            exercise = tuple(ordinal["exercise"]) if ordinal.get("exercise") else None
+            locate_only = prior.get("locate_only", False)
+            if ordinal.get("search_range"):
+                search_range = tuple(ordinal["search_range"])
+    elif all(x is None for x in (start,end,at,step)):
+        # A question may mention a moment within a deliberately wider saved clip.
+        if parent and (use_video_model or not agent_can_view_video) and not locate_only and search_range is None:
+            prior = json.loads((NOTE_OUTPUT_DIR / parent / "result.json").read_text(encoding="utf-8"))
+            if prior.get("kind") == "segment" and prior.get("clips") and not prior.get("needs_confirmation"):
+                start, end = prior["start"], prior["end"]
+        if start is None:
+            inferred = target(question)
+            start, end, at, step = (inferred.get(k) for k in ("start","end","at","step"))
+            exercise = inferred.get("exercise")
+    if at is not None:
+        if any(x is not None for x in (start,end,step)) or not math.isfinite(at) or at < 0:
+            raise ValueError("at 须为非负秒数，与时间范围、步骤互斥")
+        start, end = max(0, at-5), at+5
+    request = SegmentRequest(parent, start, end, question, video, audio, original,
+                             step=step, at=at, confirmed=allow_full_download, exercise=exercise,
+                             locate_only=locate_only, search_range=search_range)
+    settings = _task_video_settings(get_app_config(), use_video_model and not locate_only,
+                                    agent_can_view_video=locate_only or agent_can_view_video)
+    if exercise:
+        title = f"第 {exercise[0]} 题第 {exercise[1]} 问"
+    else:
+        title = f"定位第 {step} 步" if step else f"片段回看 {start:g}–{end:g} 秒"
     child = uuid.uuid4().hex
     try:
-        _index_step_task(child, platform, f"片段回看 {start:g}–{end:g} 秒")
+        _index_step_task(child, platform, title)
         _write_status(child, TaskStatus.PENDING, message="任务排队中")
         _submit_registered_task(child, threading.Event(), video_url=origin, platform=platform,
                                 segment=request, video_settings=settings)
@@ -1285,6 +1429,7 @@ def _stage_label(status: str) -> str:
         "INITIALIZING": "准备中",
         "PARSING": "解析中",
         "DOWNLOADING": "下载中",
+        "ANALYZING": "片段分析中",
         "TRANSCRIBING": "转写中",
         "SUMMARIZING": "总结中",
         "FORMATTING": "格式化中",
@@ -1405,11 +1550,52 @@ def _task_status(task_id: str) -> str:
                 result["title"] = title
         except Exception as exc:
             logger.warning("读取任务名称失败 task_id=%s: %s", task_id, sanitize_error_text(exc))
+        if result.get("kind") == "segment" and result.get("clips"):
+            payload["next_steps"] = [
+                "能直接分析连续视频时用视频工具打开 clips[].path。片内时间加 start 即原片秒数。"
+                "区分自己看到的内容和 visual_analysis 中的辅助模型结果。不要用拼图或单帧推断过程。"
+            ]
+            if result.get("analysis_by") == "agent" and not result.get("video_model_requested"):
+                payload["next_steps"].append(
+                    "只能看图片、读文字或无法打开视频时，直接复用片段调用辅助模型 "
+                    f"inspect_video_segment(task_id='{task_id}', agent_can_view_video=False, question=原问题)。"
+                    "远程服务可能上传视频并收费，须符合用户授权。"
+                )
+            elif result.get("video_model_requested"):
+                payload["next_steps"].append("辅助分析未覆盖的片段请标明未核实。若无法直接看视频，请检查辅助模型配置。")
         if result.get("kind") == "material":
             payload["next_steps"] = [
                 "读取素材并撰写笔记；写完后根据内容拟定简短具体的语义任务名（优先采用笔记标题），"
                 f"调用 task(task_id='{task_id}', action='rename', title='语义任务名') 回写名称，再向用户交付。"
             ]
+            if result.get("video_path"):
+                payload["next_steps"].append("优先使用 visual_analysis 中已核实的内容。只有能直接查看视频时才自行分析 video_path，勿根据拼图推断过程。")
+    if status == "ANALYZING" and "正在准备片段" in payload["message"]:
+        payload["stage"] = "准备片段中"
+    if status == "DOWNLOADING" and "授权" in payload["message"]:
+        try:
+            written = sum(p.stat().st_size for p in (task_dir / "raw").iterdir() if p.is_file() and not p.is_symlink())
+            payload["message"] += f"，当前已写入 {written / 1024**2:.2f} MiB"
+        except OSError:
+            pass
+    if isinstance(result, dict) and result.get("needs_time_range"):
+        payload["stage"] = "等待核对时间范围"
+        payload["needs_time_range"] = True
+        payload["next_steps"] = [
+            "查看 locator.candidates 的时间和语音线索，必要时请用户补充时间。"
+            f"确认范围后调用 inspect_video_segment(task_id='{task_id}', start=起点秒数, end=终点秒数, question=原问题)。"
+            "只能看图或文字时同时传 agent_can_view_video=False。"
+        ]
+        if result.get("locator", {}).get("preview_sheet"):
+            payload["next_steps"].insert(0, "查看 locator.preview_sheet 的时间标记，可用候选的 play_url 回到对应分 P 核对。")
+    if isinstance(result, dict) and result.get("needs_confirmation"):
+        payload["stage"] = "等待确认整片下载"
+        payload["needs_confirmation"] = True
+        payload["next_steps"] = [
+            "向用户说明耗时、流量和空间风险并询问是否允许下载整片。只有明确同意后，"
+            f"调用 inspect_video_segment(task_id='{task_id}', allow_full_download=True, question=原问题)。"
+            "只能看图或文字时同时传 agent_can_view_video=False。"
+        ]
     if result_error:
         payload["result_error"] = result_error
     if result_pending:
@@ -1682,11 +1868,19 @@ def _task_rename(task_id: str, title: str) -> str:
 @mcp.tool()
 def task(
     task_id: str,
-    action: Literal["status", "transcript", "cancel", "rename"] = "status",
+    action: Literal["status", "transcript", "cancel", "rename", "media"] = "status",
     segment_range: str = "",
     title: str = "",
+    clip_index: int = 1,
+    media_type: Literal["sheet", "frame", "audio"] = "sheet",
+    at: Optional[float] = None,
 ) -> str:
     """查询、取消或命名单个任务。
+
+    - action="media"：按需读取成功片段任务中的一段素材，clip_index 从 1 开始。
+      media_type="sheet" 返回时间拼图，"frame" 配合 at=原片秒数取单帧，"audio" 返回该片段的声音。
+      拼图、单帧仅用于明确要求截图或核对细节。不能看连续视频时，直接用 inspect_video_segment 的
+      agent_can_view_video=false 调用辅助模型。附件会交给当前宿主客户端，仅在允许分享素材时使用。
 
     - action="status"（默认）：轻量状态快照——SUCCESS 时 result 含 markdown / note_dir / title。
       默认不含完整转写（数万 token 会撑爆 context）；需转写走 action="transcript"；
@@ -1705,6 +1899,12 @@ def task(
     task_id = _validate_task_id(task_id)
     if action == "status":
         return _task_status(task_id)
+    if action == "media":
+        from videonote_mcp.segment_assets import media_content
+
+        if _read_task_status(task_id) != "SUCCESS":
+            raise ValueError("仅可读取已成功的片段任务")
+        return media_content(NOTE_OUTPUT_DIR / task_id, clip_index, media_type, at, _guard_data_boundary)
     if action == "transcript":
         return _task_transcript(task_id, segment_range=segment_range)
     if action == "cancel":
@@ -1712,7 +1912,7 @@ def task(
     if action == "rename":
         return _task_rename(task_id, title)
     # schema Literal 已约束 action；直接调用/老客户端仍可能传非法值（#138 入口显式报错）
-    raise ValueError(f"action 必须是 status / transcript / cancel / rename，收到: {action!r}")
+    raise ValueError(f"action 必须是 status / transcript / cancel / rename / media，收到: {action!r}")
 
 
 @mcp.tool()
@@ -1721,7 +1921,8 @@ def list_tasks(limit: Optional[int] = None, offset: int = 0) -> str:
 
     - limit: 可选，最多返回条数（缺省全部）；offset: 可选，跳过条数（配合 limit 分页）。
     返回 [{task_id, title, status, summary, platform, created_at, note_dir}]——
-    Agent 据此枚举任务、按语义标题识别，无需预先知道 task_id。
+    向用户展示任务时，优先使用标题、状态和创建时间。同名任务可用来源平台和
+    短 ID 区分。后续查询及清理请始终传完整 task_id。
     """
     from app.db.video_task_dao import list_tasks as _list
 
@@ -1747,9 +1948,9 @@ def cleanup(
 ) -> str:
     """清理任务产物（合并自 cleanup_note / cleanup_all，#138）。
 
-    - task_id 非空 = 清理单个任务的中间产物（下载的视频/音频、转写、截图、临时文件、
-      dl 目录等）：include_note=True 时连最终笔记一起删（含 manifest 记录 + 全局索引
-      video_tasks 该任务记录，否则 list_tasks 出现 note_dir 悬空的任务）；
+    - task_id 非空时只清理选中任务。默认清理下载的音视频、转写和临时文件，
+      保留最终笔记、笔记截图和任务记录。include_note=True 会删除任务目录、
+      数据目录内已登记的便携笔记副本和对应索引记录。
     - task_id 为空 = 全局清理（类似恢复出厂）：清空 note_results / static/screenshots /
       static/cover / covers / note_cache 与 video_tasks 全局索引；include_config=True 时连
       config/（LLM key / cookie / 转写设置）一起清；include_models=True 时连 models/
@@ -2185,7 +2386,9 @@ def inspect_video(url: str, platform: Optional[str] = None) -> str:
     角色，#136 合并）：空 url / 本地文件不存在 / 内网 SSRF / 平台解析失败 →
     {ok: false, platform?, error}——generate_note 内部也会校验，这里提前给原因。
     generic（未知站点）会走 yt-dlp 展开确认（较慢，几秒）。
-    抖音使用原生 Cookie/签名详情接口，不走 yt-dlp；短链、精选页统一为 /video/{id}。
+    抖音、小红书可粘贴含单条链接的分享文案。小红书优先保留分享短链。若 entries[].use_original_url
+    为 true，后续任务使用用户原链接，避免丢失访问参数，不要在回复中展示签名。
+    抖音使用原生详情接口，空响应时尝试本机浏览器加载公开网页。短链、精选页统一为 /video/{id}。
     元信息成功不等于下载/转写成功。已扫码仍失败时，先核对 MCP 与 CLI 的版本、
     data_dir / VIDEONOTE_CONFIG_DIR；附加登录校验或 msToken 初始化未能确认不等于
     Cookie 过期，不要仅凭这类错误让用户反复扫码。凭证只在终端/官方浏览器输入。
@@ -2234,9 +2437,13 @@ def get_config(provider_id: str = "") -> str:
     safe = {k: v for k, v in raw.items() if not any(s in k.lower() for s in _blocked)}
     for field in ("video_local_base_url", "video_remote_base_url", "video_native_dir"):
         safe.pop(field, None)
+    safe.update(video_analysis_default="agent", video_fallback_configured=False,
+                video_fallback_accepts_video=False, image_only_agent_requires_video_model=True)
     try:
         video = video_settings(raw)
-        safe.update(media_mode=resolve_media_mode(raw), video_deployment=video.deployment,
+        safe.update(video_fallback_configured=video.deployment != "grid",
+                    video_fallback_accepts_video=video.deployment != "grid" and not video.gateway,
+                    media_mode=resolve_media_mode(raw), video_deployment=video.deployment,
                     video_model=video.model, video_protocol=video.protocol if video.model else None)
         if video.deployment == "native":
             from app.video_providers import wemm_models
@@ -2318,18 +2525,19 @@ def batch_generate_notes(
     notes_dir: Optional[str] = None,
     media_mode: Optional[Literal["auto", "speed", "quality"]] = None,
     intent: str = "",
+    use_video_model: bool = False,
 ) -> str:
     """对播放列表/合集/分 P 链接批量提交「配置 LLM」笔记任务（服务端逐个排队）。
 
     这是后备路径：当前对话 Agent 无法看图，或用户明确要求配置 LLM 时才用。
     默认路径是每集 `prepare_note_material`，由 Agent 自己写笔记。
 
-    参数策略：除 video_url 外全部可选——不传即套 setup ③ 配置的默认
+    参数策略：除 video_url 外全部可选——不传即套 setup 配置的默认
     （与 generate_note 同款；仅需覆盖时显式传）。每条任务同样优先用平台官方字幕
     （YouTube/B 站人工+自动字幕），无字幕才走转写引擎。
 
     - media_mode: auto 按需获取画面（默认），speed 仅读字幕或缓存文字，quality 获取音视频。
-      视频引擎由本机配置，默认本地拼图，启用远程服务时按协议发送片段、抽帧与字幕或仅字幕。
+    - use_video_model: 默认 false，由主 Agent 或笔记模型直接使用素材。仅在需要已配置的辅助模型时传 true，远程服务可能上传素材并收费。
     - intent: 用户的任务目的，如“简要概括”“复现操作步骤”，供 auto 判断。结果含 media_decision 和 visual_analysis。
     - video_url: 必填，B 站分 P / YouTube 播放列表等可展开为多集的链接；
     - max_entries: 最多提交条数（默认 10，防 200 集播放列表一次全排；超出截断并标记 truncated）；
@@ -2387,6 +2595,7 @@ def batch_generate_notes(
             link=link,
             video_understanding=video_understanding,
             media_mode=media_mode,
+            use_video_model=use_video_model,
             intent=intent,
             video_interval=video_interval,
             grid_size=grid_size,
@@ -2491,7 +2700,7 @@ def _export_transcript(
     """把已完成任务的转写导出为纯格式文件（SRT/VTT/JSON），返回文件路径。
 
     - task_id: 必填，已完成任务的 task_id（generate_note / prepare_note_material 返回）；
-    - formats: 可选，要导出的格式列表（srt/vtt/json），缺省取 setup 配置的「导出格式默认」；
+    - formats: 可选，要导出的格式列表（srt/vtt/json），缺省取 setup 配置的「自动导出」；
     - out_dir: 可选，输出目录（缺省为 note_results/{task_id}/gen/；支持 file:// URI）。
 
     只做确定性机械渲染（时间轴换算），不调用 LLM。返回
@@ -2671,7 +2880,7 @@ def process_media(
 
     - action="export"（默认）：把已完成任务的转写导出为纯格式文件（SRT/VTT/JSON，
       确定性机械渲染，不调 LLM）。需 task_id；formats 可选（srt/vtt/json，缺省取
-      setup「导出格式默认」）；out_dir 可选（缺省 note_results/{task_id}/gen/）。
+      setup「自动导出」）；out_dir 可选（缺省 note_results/{task_id}/gen/）。
       优先规范转写缓存，缺失/损坏回退 result.json，不改写原缓存；已知失败/运行中拒绝，
       UNKNOWN 旧任务可恢复导出但不等于 SUCCESS；转写 Resource 仍要求 SUCCESS。
       返回 {ok, task_id, formats: {fmt: "file://绝对路径"}, errors: {}}，供 Agent 直接 Read；

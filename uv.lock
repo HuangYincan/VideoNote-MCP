@@ -4067,9 +4067,10 @@ wheels = [
 
 [[package]]
 name = "videonote"
-version = "0.2.7"
+version = "0.3.0"
 source = { editable = "." }
 dependencies = [
+    { name = "av" },
     { name = "cryptography" },
     { name = "faster-whisper" },
     { name = "ffmpeg-python" },
@@ -4082,6 +4083,7 @@ dependencies = [
     { name = "packaging" },
     { name = "pillow" },
     { name = "playwright" },
+    { name = "prompt-toolkit" },
     { name = "pydantic" },
     { name = "python-dotenv" },
     { name = "qrcode" },
@@ -4119,6 +4121,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "av", specifier = ">=16" },
     { name = "cryptography", specifier = ">=50.0.0" },
     { name = "faster-whisper", specifier = ">=1.2.0" },
     { name = "ffmpeg-python", specifier = ">=0.2.0" },
@@ -4134,6 +4137,7 @@ requires-dist = [
     { name = "packaging", specifier = ">=24" },
     { name = "pillow", specifier = ">=11.0.0" },
     { name = "playwright", specifier = ">=1.48.0" },
+    { name = "prompt-toolkit", specifier = ">=3.0.41,<4" },
     { name = "pyannote-audio", marker = "extra == 'diarization'", specifier = ">=3.1" },
     { name = "pydantic", specifier = ">=2.11.2" },
     { name = "python-dotenv", specifier = ">=1.1.0" },

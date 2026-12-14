@@ -14,7 +14,9 @@ import json
 import re
 from dataclasses import dataclass, field
 from typing import Optional
+from urllib.parse import urlsplit
 
+from app.downloaders.share_cache import ShareCache
 from app.downloaders.xiaohongshu_sign import get_a1_and_web_id, sign
 from app.services.cookie_manager import CookieConfigManager
 from app.services.proxy_config_manager import ProxyConfigManager
@@ -29,6 +31,7 @@ from app.utils.url_safety import (
 )
 
 logger = get_logger(__name__)
+_notes = ShareCache()
 
 EDITH = "https://edith.xiaohongshu.com"
 HOME = "https://www.xiaohongshu.com"
@@ -43,6 +46,10 @@ _LOGIN_HINT = (
 _UA = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"
+)
+_SHARE_UA = (
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
+    "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
 )
 _WEB_HEADERS = {
     "User-Agent": _UA,
@@ -231,15 +238,23 @@ def _cover_url(note: dict) -> Optional[str]:
 
 
 def note_from_state(state: dict, note_id: str, page_url: str) -> XiaohongshuNote:
-    nmap = ((state.get("note") or {}) if isinstance(state, dict) else {}).get("noteDetailMap") or {}
-    if not isinstance(nmap, dict):
-        nmap = {}
-    card = nmap.get(note_id)
-    if not isinstance(card, dict) and nmap:
-        card = next(iter(nmap.values()), None)
-    note = (card or {}).get("note") if isinstance(card, dict) else None
-    if not isinstance(note, dict):
+    def nested(*keys):
+        current = state
+        for key in keys:
+            if not isinstance(current, dict):
+                return {}
+            current = current.get(key)
+        return current if isinstance(current, dict) else {}
+
+    note = nested("note", "noteDetailMap", note_id, "note")
+    if note and note.get("noteId", note_id) != note_id:
         note = {}
+    if not note:
+        # App share pages use an unkeyed payload. Never fall back to
+        # recommended posts or arbitrary video URLs in the same document.
+        shared = nested("noteData", "data", "noteData")
+        if shared.get("noteId") == note_id:
+            note = shared
     video_url, duration = _pick_video_url(note)
     title = (note.get("title") or "").strip() or (note.get("desc") or "").strip()[:80]
     return XiaohongshuNote(
@@ -411,21 +426,39 @@ class XiaohongshuAuth:
         else:
             self._seed_device()
 
+    @staticmethod
+    def _check_note_page(url: str) -> None:
+        path = urlsplit(url).path.rstrip("/")
+        if path == "/login":
+            raise RuntimeError("小红书要求登录。请核对原分享链接和当前客户端的登录状态，必要时运行 videonote login xiaohongshu")
+        if path == "/404":
+            raise RuntimeError("小红书笔记不可访问。请复制 App 中的分享短链，或提供保留访问参数的原始链接")
+
     def fetch_note(self, video_url: str) -> XiaohongshuNote:
         """拉笔记页并解析。短链先解；缺登录时仍尝试（公开笔记可能成功）。"""
         assert_public_http_url(video_url)
+        key = None
+        if self._owns_session:
+            key = _notes.key(video_url, self._cookie_mgr.get("xiaohongshu"))
+            saved = _notes.get(key)
+            if saved is not None:
+                return saved
         page_url = canonicalize_note_url(video_url)
         if not is_xiaohongshu_page_url(page_url):
             raise ValueError(f"不是小红书笔记链接: {sanitize_url(page_url)}")
+        XiaohongshuAuth._check_note_page(page_url)
         note_id = extract_video_id(page_url, "xiaohongshu")
         if not note_id:
+            if host_matches(video_url, "xhslink.com", "xhslink.cn"):
+                raise ValueError("小红书短链未跳转到笔记，请重新分享视频链接或检查登录状态")
             raise ValueError(f"无法从小红书链接提取笔记 ID: {sanitize_url(video_url)}")
         self.load_stored()
         if not _cookie_dict_from_jar(self._session_obj().cookies).get("web_session"):
             self.activate()
         session = self._session_obj()
+        mobile = urlsplit(page_url).path.startswith("/discovery/item/")
         headers = {
-            "User-Agent": _UA,
+            "User-Agent": _SHARE_UA if mobile else _UA,
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
             "Referer": f"{HOME}/",
@@ -438,17 +471,22 @@ class XiaohongshuAuth:
             raise RuntimeError(
                 f"小红书笔记页 HTTP {resp.status_code}。{ _LOGIN_HINT}"
             )
+        XiaohongshuAuth._check_note_page(resp.url or page_url)
         state = parse_initial_state(resp.text or "")
         if not state:
             raise RuntimeError(
                 "无法解析小红书笔记页（可能需登录或遇到验证码）。" + _LOGIN_HINT
             )
         note = note_from_state(state, note_id, page_url)
+        if not note.video_url and note.raw.get("type") != "normal":
+            raise RuntimeError("小红书未返回目标笔记的可用媒体，请检查分享链接和登录状态")
         if not note.title:
             # og:title 兜底
             m = re.search(r'<meta[^>]+property=["\']og:title["\'][^>]+content=["\']([^"\']+)', resp.text or "", re.I)
             if m:
                 note.title = m.group(1).strip()
+        if key is not None and note.video_url:
+            _notes.put(key, note)
         return note
 
 

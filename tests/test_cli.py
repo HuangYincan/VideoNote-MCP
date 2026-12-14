@@ -312,7 +312,7 @@ class TestLoginYoutube:
         monkeypatch.setattr(cli, "_verify_youtube_login", lambda **kw: "")
         cli._login_youtube(["--browser", "safari"])
         out = _cli_out(capsys)
-        assert "登录态有效" in out
+        assert "访问测试通过" in out and "登录态有效" not in out
         # 配置已保存（cookie list 可见）
         capsys.readouterr()
         cli._cookie_cli(["list"])
@@ -339,6 +339,44 @@ class TestLoginYoutube:
         with pytest.raises(SystemExit) as ei:
             cli._login_youtube(["--browser", "netscape"])
         assert ei.value.code == 2
+
+    @pytest.mark.parametrize("source", [{"browser": "chrome"}, {"cookie": "SID=test-value"}])
+    def test_failed_access_test_keeps_original_settings(self, source, tmp_path, monkeypatch, capsys):
+        from app.services.cookie_manager import CookieConfigManager
+
+        monkeypatch.setenv("VIDEONOTE_CONFIG_DIR", str(tmp_path))
+        mgr = CookieConfigManager()
+        mgr.set_browser("youtube", "firefox")
+        before = mgr.path.read_bytes()
+        monkeypatch.setattr(cli, "_verify_youtube_login", lambda **kw: "Read error SID=test-value" if kw["cookie"] else "Read error")
+        cli._test_youtube_source(**source, exit_on_fail=False)
+        out = _cli_out(capsys)
+        assert "原设置已保留" in out and "test-value" not in out
+        assert mgr.path.read_bytes() == before
+
+    def test_manual_source_supersedes_browser_after_access_test(self, monkeypatch, tmp_path, capsys):
+        from app.services.cookie_manager import CookieConfigManager
+
+        monkeypatch.setenv("VIDEONOTE_CONFIG_DIR", str(tmp_path))
+        mgr = CookieConfigManager()
+        mgr.set_browser("youtube", "edge")
+        monkeypatch.setattr(cli, "_verify_youtube_login", lambda **kw: "")
+        cli._test_youtube_source(cookie="SID=test-value")
+        assert mgr.get("youtube") == "SID=test-value" and not mgr.get_browser("youtube")
+        assert "test-value" not in _cli_out(capsys)
+
+    def test_invalid_manual_source_is_not_verified_or_saved(self, monkeypatch, tmp_path, capsys):
+        from app.services.cookie_manager import CookieConfigManager
+
+        monkeypatch.setenv("VIDEONOTE_CONFIG_DIR", str(tmp_path))
+        mgr = CookieConfigManager()
+        mgr.set_browser("youtube", "chrome")
+        verify = mock.Mock()
+        monkeypatch.setattr(cli, "_verify_youtube_login", verify)
+        cli._test_youtube_source(cookie="not-a-cookie", exit_on_fail=False)
+        verify.assert_not_called()
+        assert mgr.get_browser("youtube") == "chrome"
+        assert "原设置已保留" in _cli_out(capsys)
 
     def test_unknown_platform_rejected(self, capsys):
         with pytest.raises(SystemExit) as ei:
@@ -984,7 +1022,7 @@ class _FakeInq:
         assert got_kind == kind, f"期望 {got_kind!r}，但调用的是 {kind!r}"
         return value
 
-    def select(self, message, choices=None, keybindings=None):
+    def select(self, message, choices=None, keybindings=None, default=None):
         return _InqResult(self._next("select"))
 
     def confirm(self, message, default=False, keybindings=None):
@@ -1002,12 +1040,42 @@ class TestSetupCookieMenu:
         from app.services.cookie_manager import CookieConfigManager
 
         mgr = CookieConfigManager(filepath=str(tmp_path / "downloader.json"))
-        assert cli._cookie_status_text(mgr, "bilibili") == "✗ 未登录"
+        assert cli._cookie_status_text(mgr, "bilibili") == "未配置"
         mgr.set("bilibili", "SESSDATA=test")
-        assert "✓ 已登录" in cli._cookie_status_text(mgr, "bilibili")
+        assert cli._cookie_status_text(mgr, "bilibili") == "已配置"
         assert "SESSDATA=test" not in cli._cookie_status_text(mgr, "bilibili")
         mgr.set_browser("youtube", "chrome")
-        assert cli._cookie_status_text(mgr, "youtube") == "✓ 已登录（浏览器 chrome）"
+        assert cli._cookie_status_text(mgr, "youtube") == "已配置 · Chrome"
+
+    @pytest.mark.parametrize("platform", ["bilibili", "douyin", "kuaishou"])
+    def test_browser_only_legacy_config_does_not_count_as_login(self, tmp_path, monkeypatch, platform):
+        from app.services.cookie_manager import CookieConfigManager
+
+        monkeypatch.setenv("VIDEONOTE_CONFIG_DIR", str(tmp_path))
+        mgr = CookieConfigManager()
+        mgr.set_browser(platform, "chrome")
+        assert cli._cookie_status_text(mgr, platform) == "需重新配置"
+        assert cli._login_summary() == "尚未配置"
+        inq = mock.Mock()
+        inq.select.return_value.execute.return_value = "back"
+        cli._wizard_cookie_platform(inq, platform)
+        actions = [item["value"] for item in inq.select.call_args.kwargs["choices"]]
+        assert "browser" not in actions and "clear" in actions and "manual" in actions
+        assert mgr.get_browser(platform) == "chrome"
+        mgr.set(platform, "token=example")
+        assert cli._cookie_status_text(mgr, platform) == "已配置"
+        assert cli._login_summary() == "已配置 1 个平台"
+
+    def test_invalid_nested_cookie_values_do_not_count_as_login(self, monkeypatch, tmp_path, capsys):
+        from app.services.cookie_manager import CookieConfigManager
+
+        monkeypatch.setenv("VIDEONOTE_CONFIG_DIR", str(tmp_path))
+        mgr = CookieConfigManager()
+        mgr.path.write_text('{"youtube":{"cookie":{"secret":1},"browser":["secret"]}}')
+        assert cli._cookie_status_text(mgr, "youtube") == "未配置"
+        assert cli._login_summary() == "尚未配置"
+        cli._cookie_cli(["list"])
+        assert "secret" not in _cli_out(capsys)
 
     def test_main_menu_has_dedicated_platform_login_section(self):
         captured = []
@@ -1019,7 +1087,7 @@ class TestSetupCookieMenu:
 
         cli._wizard(_MenuInq())
         names = captured[0]
-        assert names == ["① Agent 客户端", "② 语音转写引擎", "③ 平台登录", "④ 其他", "⑤ 任务管理", "⑥ 关于与更新", "✔ 完成 / 退出"]
+        assert names == ["Agent 管理", "平台登录", "语音转写", "视频理解", "笔记与导出", "任务管理", "关于与更新", "退出"]
         assert all("（" not in name and "）" not in name for name in names)
         assert not any("LLM 供应商" in name for name in names)
 
@@ -1040,7 +1108,7 @@ class TestSetupCookieMenu:
         cli._wizard(inq)
         assert calls == [(Path(os.environ["VIDEONOTE_CONFIG_DIR"]), inq)]
 
-    @pytest.mark.parametrize("key", ["\x03", "\x1b[D"])
+    @pytest.mark.parametrize("key", ["\x03", "\x1b"])
     def test_main_menu_real_interrupt_keys(self, key):
         from InquirerPy import inquirer
         from prompt_toolkit.application import create_app_session
@@ -1052,17 +1120,19 @@ class TestSetupCookieMenu:
             with pytest.raises(KeyboardInterrupt):
                 cli._wizard(inquirer)
 
-    def test_other_menu_contains_mllm_with_current_status(self):
+    def test_notes_and_video_have_separate_settings(self):
         captured = []
 
-        class _OtherMenuInq:
+        class _SectionInq:
             def select(self, message, choices=None, keybindings=None, **kwargs):
                 captured.append([choice["name"] for choice in choices])
                 return _InqResult("back")
 
-        cli._wizard_other(_OtherMenuInq())
-        assert captured[0][0] == "MLLM供应商（未配置供应商）"
-        assert "④ 其他" not in captured[0]
+        cli._notes_menu(_SectionInq())
+        cli._video_menu(_SectionInq())
+        assert captured[0][1].split() == ["总结模型", "未填密钥"]
+        assert not any("视频引擎" in name for name in captured[0])
+        assert [item.split()[0] for item in captured[1][:4]] == ["辅助模型", "素材策略", "计算设备", "抽帧间隔"]
 
 
 class TestWizardProviderCli:

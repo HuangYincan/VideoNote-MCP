@@ -1,11 +1,14 @@
 import os
 import re
+from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
 
+from app.downloaders.share_cache import ShareCache
 from app.services.cookie_manager import CookieConfigManager
 from app.utils.logger import get_logger
-from app.utils.url_safety import public_get, public_post, sanitize_url
+from app.utils.media_source import share_url
+from app.utils.url_safety import host_matches, public_get, public_post, sanitize_url
 
 KUAISHOU_API_BASE = 'https://www.kuaishou.com/graphql'
 KUAISHOU_URL = "https://www.kuaishou.com/"
@@ -31,6 +34,17 @@ headers = {
 
 logger = get_logger(__name__)
 
+_details = ShareCache()
+_HOSTS = ("kuaishou.com", "gifshow.com")
+
+
+def _photo_id(url):
+    if not host_matches(url, *_HOSTS):
+        return None
+    match = re.fullmatch(r"/short-video/([a-zA-Z0-9_-]{1,80})/?", urlsplit(url).path)
+    return match.group(1) if match else None
+
+
 cfm = None  # 惰性单例（B13）：import 不构造 CookieConfigManager，避免落空 downloader.json
 
 
@@ -48,28 +62,26 @@ class KuaiShou:
 
     @staticmethod
     def _extract_kuaishou_link(text):
-
-        url = re.findall(r'http[s]?://(?:[a-zA-Z]|[0-9]|[$-_@.&+]|[!*\(\),]|(?:%[0-9a-fA-F][0-9a-fA-F]))+', text)
-        if not url:
-            return None
-        return url[0]
+        url = share_url(text)
+        if re.fullmatch(r"https?://\S+", url, re.I) and host_matches(url, *_HOSTS):
+            return url
+        return None
 
     def get_photo_id(self, url):
-        # public_get 逐跳校验（#140）：快手短链跟随重定向的每一跳都先过公网校验
-        response = public_get(url, headers=self.header, timeout=(5, 10))
-        real_url = response.url
-        # 提取short—video/后面的id
-        pattern = re.compile(r'short-video/(\w+)')
-        match = pattern.search(real_url)
-        if match is None:
+        if not host_matches(url, *_HOSTS):
             return None
-        return match.group(1)
+        direct = _photo_id(url)
+        if direct:
+            return direct
+        # Resolve shares anonymously. Only the fixed HTTPS detail endpoint needs the session.
+        with public_get(url, headers=headers.copy(), stream=True, timeout=(5, 10)) as response:
+            return _photo_id(response.url)
 
     def get_temp_cookies(self):
-        is_exist = _get_cfm().get('kuaishou')
-        if is_exist:
-            return is_exist
-        res = public_get(url=KUAISHOU_URL, headers=self.header, allow_redirects=True, timeout=(5, 10))
+        self.cookie = _get_cfm().get('kuaishou')
+        if self.cookie:
+            return self.cookie
+        res = public_get(url=KUAISHOU_URL, headers=headers.copy(), allow_redirects=True, timeout=(5, 10))
         cookie_string = '; '.join([f"{k}={v}" for k, v in res.cookies.get_dict().items()])
         return cookie_string
 
@@ -88,23 +100,39 @@ class KuaiShou:
     def run(self, url):
         real_url = KuaiShou._extract_kuaishou_link(url)
         if not real_url:
-            raise RuntimeError(f"快手视频 URL 解析失败 {sanitize_url(url)}")
+            raise RuntimeError("快手视频 URL 解析失败，请提供单条快手作品链接")
 
         cookies = self.get_temp_cookies()
         if not cookies:
-            raise RuntimeError(f"快手视频 cookies 解析失败 {sanitize_url(url)},请考虑设置环境变量 KUAISHOU_COOKIES")
+            raise RuntimeError("快手视频 cookies 解析失败，请在「平台登录」中更新快手登录状态")
 
-        self.header['Cookie'] = cookies.strip()
         photo_id = self.get_photo_id(real_url)
         if photo_id is None:
-            raise RuntimeError(f"快手视频 ID 解析失败 {sanitize_url(url)}")
+            raise RuntimeError("快手视频 ID 解析失败，请重新分享单条作品链接")
+        key = _details.key(photo_id, self.cookie)
+        cached = _details.get(key)
+        if cached is not None:
+            return cached
+        self.header['Cookie'] = cookies.strip()
         video_details = self.get_video_details(real_url, photo_id)
         logger.debug("快手视频详情已获取")
-        if video_details is None:
-            raise RuntimeError(f"快手视频详情解析失败 {sanitize_url(url)}")
+        if not isinstance(video_details, dict):
+            raise RuntimeError(f"快手视频详情解析失败 {sanitize_url(real_url)}")
         data = video_details.get('data')
-        if data is None:
-            raise RuntimeError(f"快手视频详情响应无 data(接口可能变更): {sanitize_url(url)}")
+        if not isinstance(data, dict):
+            raise RuntimeError(f"快手视频详情响应无 data(接口可能变更): {sanitize_url(real_url)}")
+        detail = data.get("visionVideoDetail")
+        if not detail and "jsSdkUrl" in data:
+            raise RuntimeError(
+                "快手要求页面验证。请在浏览器确认作品可播放，并在「平台登录」中更新快手登录状态，或提供本地视频。"
+            )
+        photo = detail.get("photo") if isinstance(detail, dict) else None
+        if not isinstance(photo, dict) or not photo.get("id"):
+            raise RuntimeError("快手未返回作品详情，请确认链接有效且有权查看该作品")
+        if str(photo["id"]) != photo_id:
+            raise RuntimeError("快手返回的作品编号与链接不一致，请重新分享单条作品")
+        if photo.get("photoUrl"):
+            _details.put(key, data)
         return data
 
 

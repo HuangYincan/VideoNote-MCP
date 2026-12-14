@@ -192,3 +192,60 @@ def test_gemini_malformed_enablement_blocks_install_before_writing(tmp_path, des
     with pytest.raises(ConfigError, match="启用状态无效"):
         mcp_clients.inspect(client, desired)
     assert not client.path.exists()
+
+
+@pytest.mark.parametrize("platform,relative,key", [
+    ("darwin", "Applications/Cursor.app/Contents/Info.plist", "cursor"),
+    ("darwin", "Applications/Claude.app/Contents/Info.plist", "claude-desktop"),
+    ("win32", "local/Programs/Microsoft VS Code/Code.exe", "vscode"),
+    ("win32", "programs/Kiro/Kiro.exe", "kiro"),
+    ("win32", "local/AnthropicClaude/Claude.exe", "claude-desktop"),
+    ("linux", "data/applications/cursor.desktop", "cursor"),
+    ("linux", "shared/applications/code.desktop", "vscode"),
+])
+def test_desktop_discovery_is_read_only(tmp_path, platform, relative, key, monkeypatch):
+    """Use only fixture locations, even when the host itself has desktop applications."""
+    env = {"LOCALAPPDATA": str(tmp_path / "local"), "ProgramFiles": str(tmp_path / "programs"),
+           "XDG_DATA_HOME": str(tmp_path / "data"), "XDG_DATA_DIRS": str(tmp_path / "shared")}
+    real_is_file = Path.is_file
+    monkeypatch.setattr(Path, "is_file", lambda path: path.is_relative_to(tmp_path) and real_is_file(path))
+    run = Mock(side_effect=AssertionError("discovery must not launch an Agent"))
+    monkeypatch.setattr(subprocess, "run", run)
+    app = tmp_path / relative
+    app.parent.mkdir(parents=True)
+    assert not mcp_clients._desktop_agents(platform, tmp_path, env)
+    app.write_bytes(b"fixture")
+    before = set(tmp_path.rglob("*"))
+    found = {c.key: c for c in mcp_clients.clients(platform, tmp_path, env, which=lambda _: None)}
+    assert [c.key for c in found.values() if c.installed] == [key]
+    assert found[key].detected and found[key].detected_by == "app"
+    assert set(tmp_path.rglob("*")) == before and app.read_bytes() == b"fixture"
+    run.assert_not_called()
+
+
+def test_discovery_prefers_executable_and_distinguishes_leftover_configs(tmp_path, monkeypatch):
+    monkeypatch.setattr(mcp_clients, "_desktop_agents", lambda *_: {"cursor"})
+    commands = {"cursor": "/bin/cursor", "codex": "/bin/codex", "kiro": "/bin/kiro"}
+    for dirname in (".cursor", ".copilot", ".grok", ".pi/agent", ".codex"):
+        (tmp_path / dirname).mkdir(parents=True)
+    (tmp_path / ".cursor/mcp.json").write_text("{}")
+    (tmp_path / ".grok/config.toml").write_text("# leftover")
+    found = {c.key: c for c in mcp_clients.clients("linux", tmp_path, {}, which=commands.get)}
+    assert all(found[k].installed and found[k].detected_by == "cli" for k in ("cursor", "codex", "kiro"))
+    assert found["grok-build"].detected and not found["grok-build"].installed
+    assert found["grok-build"].detected_by == "config"
+    assert not found["copilot-cli"].detected and not found["pi"].detected
+
+
+def test_unreadable_install_and_config_locations_do_not_hide_other_agents(tmp_path, monkeypatch):
+    def restricted(path):
+        if path.name in ("code.desktop", "opencode.jsonc"):
+            raise PermissionError("private")
+        return False
+
+    monkeypatch.setattr(Path, "is_file", restricted)
+    candidates = mcp_clients.clients("linux", tmp_path, {}, which={"codex": "/bin/codex"}.get)
+    found = {c.key: c for c in candidates}
+    assert found["codex"].installed and not found["vscode"].installed
+    with pytest.raises(ConfigError, match="OPENCODE_CONFIG"):
+        mcp_clients.read_config(found["opencode"])

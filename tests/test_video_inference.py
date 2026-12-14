@@ -286,6 +286,23 @@ def test_real_clip_and_audio_merge(media, monkeypatch):
         video_analysis.analyze_video(REMOTE, video, None, cancel_event=event)
 
 
+@pytest.mark.parametrize("mode", ["auto", "quality"])
+def test_agent_reads_video_without_eager_grid(generator, media, monkeypatch, mode):
+    g, d = generator
+    video, audio = media
+    d.download.return_value.title = "录屏教程"
+    d.download.return_value.file_path = str(audio)
+    d.download_video.return_value = str(video)
+    monkeypatch.setattr(g, "_read_grid", Mock(side_effect=AssertionError("unexpected grid")))
+    monkeypatch.setattr(video_analysis, "analyze_video", Mock(side_effect=AssertionError("unexpected model")))
+    result = run(g, **server._media_options(mode, None))
+    assert result.material["video_path"] == str(video)
+    assert not result.material["frames"] and not result.material["visual_analysis"]
+    assert result.material["media_decision"]["used"] == "agent_video"
+    g._read_grid.assert_not_called()
+    video_analysis.analyze_video.assert_not_called()
+
+
 def test_auto_title_upgrade_and_grid_fallback(generator, media, monkeypatch):
     g, d = generator
     video, audio = media
@@ -301,6 +318,42 @@ def test_auto_title_upgrade_and_grid_fallback(generator, media, monkeypatch):
     assert result.material["frames"]
     d.download_video.assert_called_once()
     g._get_transcript.assert_not_called()
+
+
+@pytest.mark.parametrize("mode", ["auto", "speed"])
+def test_image_only_agent_text_sufficient_skips_provider(generator, mode):
+    g, d = generator
+    fallback = Mock(side_effect=AssertionError("unexpected provider"))
+    result = run(g, media_mode=mode, video_fallback=fallback)
+    assert result.material["media_decision"]["used"] == "text"
+    d.download_video.assert_not_called()
+    fallback.assert_not_called()
+
+
+@pytest.mark.parametrize("mode", ["auto", "quality"])
+@pytest.mark.parametrize("available", [True, False])
+def test_image_only_agent_full_video_no_grid(generator, media, monkeypatch, mode, available):
+    g, d = generator
+    video, audio = media
+    d.download.return_value.title = "录屏教程"
+    d.download.return_value.file_path = str(audio)
+    d.download_video.return_value = str(video)
+    provider = Mock()
+    if available:
+        provider.analyze.return_value = "观察结果"
+    else:
+        provider.analyze.side_effect = RuntimeError("unavailable")
+    monkeypatch.setattr(video_analysis, "create_provider", lambda _: provider)
+    monkeypatch.setattr(g, "_read_grid", Mock(side_effect=AssertionError("unexpected grid")))
+    monkeypatch.setattr(server, "video_settings", lambda _: LOCAL)
+    result = run(g, **server._media_options(mode, None, agent_can_view_video=False))
+    assert not result.material["frames"]
+    provider.analyze.assert_called_once()
+    if available:
+        assert result.material["media_decision"]["used"] == "video"
+    else:
+        assert "未经核实" in str(result.material["media_decision"]["warnings"])
+    g._read_grid.assert_not_called()
 
 
 def test_summary_keeps_export_clean():
@@ -325,28 +378,31 @@ def poll(task_id):
     pytest.fail("worker timeout")
 
 
-def test_silent_local_then_review(media, monkeypatch):
+@pytest.mark.parametrize("request_grid", [None, True])
+def test_silent_local_then_review(media, monkeypatch, request_grid):
     monkeypatch.setenv("VIDEONOTE_VIDEO_DEPLOYMENT", "grid")
     source = server.DATA_DIR / (uuid.uuid4().hex + ".mp4")
     shutil.copyfile(media[0], source)
     parent = json.loads(
-        server.prepare_note_material(str(source), media_mode="quality")
+        server.prepare_note_material(str(source), media_mode="quality", video_understanding=request_grid)
     )["task_id"]
     first = poll(parent)
-    assert first["audio_path"] is None and first["frames"]
+    assert first["audio_path"] is None and first["video_path"] == str(source)
+    assert bool(first["frames"]) is bool(request_grid)
+    assert first["media_decision"]["used"] == ("grid" if request_grid else "agent_video")
     previous = (server.NOTE_OUTPUT_DIR / parent / "result.json").read_bytes()
     review = json.loads(
         server.inspect_video_segment(parent, 0, 1.5, "画面是什么颜色？")
     )
     assert review["task_id"] != parent
     result = poll(review["task_id"])
-    assert result["source_task_id"] == parent and result["frames"]
+    assert result["source_task_id"] == parent and result["clip_path"]
     assert (server.NOTE_OUTPUT_DIR / parent / "result.json").read_bytes() == previous
     assert source.is_file()
 
 
 @pytest.mark.parametrize(
-    "start,end", [(0, 61), (-1, 1), (2, 1), (0, float("inf")), (float("nan"), 1)]
+    "start,end", [(0, 0), (-1, 1), (2, 1), (0, float("inf")), (float("nan"), 1)]
 )
 def test_reject_ranges(start, end):
     with pytest.raises(ValueError):
@@ -377,7 +433,10 @@ def test_quality_with_available_subtitles(generator, media, monkeypatch):
     g._get_transcript.assert_not_called()
 
 
-def test_review_subtitle_only_task_downloads_on_demand(media, monkeypatch):
+def test_review_subtitle_only_requires_full_download_consent(media, monkeypatch):
+    from app.downloaders import partial
+
+    monkeypatch.setattr(partial,"resolve_media",Mock(side_effect=partial.PartialUnavailable("不支持分段")))
     monkeypatch.setenv("VIDEONOTE_VIDEO_DEPLOYMENT", "grid")
     parent = uuid.uuid4().hex
     folder = server.NOTE_OUTPUT_DIR / parent
@@ -399,9 +458,17 @@ def test_review_subtitle_only_task_downloads_on_demand(media, monkeypatch):
     d.download_video.side_effect = download
     monkeypatch.setattr(pipeline, "get_downloader", lambda _: d)
     child = json.loads(server.inspect_video_segment(parent, 0, 2))["task_id"]
-    assert poll(child)["frames"]
+    assert poll(child)["needs_confirmation"]
+    assert "等待确认" in json.loads(server.task(child))["stage"]
+    d.download_video.assert_not_called()
+    with pytest.raises(ValueError):
+        server.inspect_video_segment(parent, allow_full_download=True)
+    with pytest.raises(ValueError):
+        server.inspect_video_segment(child, 0, 1, allow_full_download=True)
+    child = json.loads(server.inspect_video_segment(child, allow_full_download=True))["task_id"]
+    assert poll(child)["clip_path"]
     follow = json.loads(server.inspect_video_segment(child, 1, 2))["task_id"]
-    assert poll(follow)["frames"]
+    assert poll(follow)["clip_path"]
     d.download_video.assert_called_once()
     d.download.assert_not_called()
 
@@ -411,10 +478,8 @@ def test_setup_profiles_and_consent(monkeypatch, tmp_path):
 
     monkeypatch.setenv("VIDEONOTE_CONFIG_DIR", str(tmp_path))
     inq = Mock()
-    inq.select.return_value.execute.side_effect = ["auto", "remote", "wemm"] * 2
-    inq.text.return_value.execute.side_effect = [REMOTE.base_url, REMOTE.model] * 2 + [
-        "6"
-    ]
+    inq.select.return_value.execute.side_effect = ["remote", "wemm"] * 2
+    inq.text.return_value.execute.side_effect = [REMOTE.base_url, REMOTE.model] * 2
     inq.secret.return_value.execute.return_value = REMOTE.api_key
     inq.confirm.return_value.execute.side_effect = [False, True, False]
     cli._wizard_video(inq)
@@ -463,7 +528,7 @@ def test_repeat_review_keeps_original_caption_source(monkeypatch):
     )
     monkeypatch.setattr(httpx.Client, "post", post)
     for start, text in ((0, "第一段"), (15, "第二段")):
-        child = json.loads(server.inspect_video_segment(parent, start, start + 3))[
+        child = json.loads(server.inspect_video_segment(parent, start, start + 3, use_video_model=True))[
             "task_id"
         ]
         result = poll(child)
@@ -505,3 +570,46 @@ def test_service_outage_does_not_reroute_images_to_summary(
     assert result.media_decision["used"] == "text"
     assert not summary.call_args.kwargs["video_img_urls"]
     assert any("未将图片" in msg for msg in result.media_decision["warnings"])
+
+
+@pytest.mark.parametrize("answer,valid", [
+    ("红、蓝", True), ("Red then blue", True), ("蓝色，红色", False),
+    ("无法观看视频", False), ("红", False),
+])
+def test_video_check_requires_correct_temporal_order(answer, valid, tmp_path, monkeypatch):
+    if not shutil.which("ffmpeg"):
+        pytest.skip("requires ffmpeg")
+    provider = Mock()
+    provider.analyze.return_value = answer
+    monkeypatch.setattr(video_analysis, "create_provider", lambda _: provider)
+    monkeypatch.setattr(video_analysis.secrets.SystemRandom, "sample", lambda *a: ["red", "blue"])
+    if valid:
+        video_analysis.test_connection(LOCAL)
+    else:
+        with pytest.raises(RuntimeError, match="颜色变化"):
+            video_analysis.test_connection(LOCAL)
+    provider.analyze.assert_called_once()
+    params = provider.analyze.call_args
+    assert "红" not in params.kwargs["question"] and "蓝" not in params.kwargs["question"]
+    movie = tmp_path / "probe.mp4"
+    movie.write_bytes(params.args[0])
+    streams = video_analysis.probe(movie)
+    assert streams.video and streams.audio and streams.duration == pytest.approx(4, abs=.2)
+
+
+@pytest.mark.parametrize("field,value", [
+    ("video_local_model", None), ("video_local_protocol", []),
+    ("video_local_base_url", 42), ("video_local_api_key", {"key":"hidden"}),
+])
+def test_invalid_video_config_is_actionable_and_does_not_break_direct_handoff(field, value, monkeypatch):
+    from videonote_mcp import cli
+
+    monkeypatch.delenv("VIDEONOTE_VIDEO_DEPLOYMENT", raising=False)
+    monkeypatch.delenv("VIDEONOTE_VIDEO_LOCAL_BASE_URL", raising=False)
+    cfg = {"video_deployment": "local", "video_local_model": "model",
+           "video_local_base_url": "http://localhost:8100/v1", field: value}
+    status = cli._video_status(cfg)
+    assert "配置无效" in status and "hidden" not in status
+    assert server._task_video_settings(cfg, False).deployment == "grid"
+    with pytest.raises(ValueError, match="设置格式无效"):
+        server._task_video_settings(cfg, True)
