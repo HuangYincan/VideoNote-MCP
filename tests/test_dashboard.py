@@ -60,7 +60,7 @@ def render(screen, width=100, height=28):
     "width,height,cols",
     [(54, 18, 2), (72, 20, 2), (80, 24, 2), (100, 28, 2), (128, 32, 3)],
 )
-def test_overview_layout_and_resize(width, height, cols):
+def test_overview_layout_and_resize(terminal, width, height, cols):
     nav = tuple(terminal_ui.menu_item(f"设置{i}", str(i)) for i in range(8))
     # A future entry with no summary still needs its own card.
     ui = Dashboard(nav=nav, summary={str(i): "视频理解 · 中文长名称" for i in range(7)})

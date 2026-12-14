@@ -216,6 +216,16 @@ def main():
             assert len(provenance["files"]) == 26
             for name, sha256 in provenance["files"].items():
                 assert hashlib.sha256((templates / name).read_bytes()).hexdigest() == sha256
+            # #81: uvx may resolve a different SDK and HTTP backend than uv.lock.
+            # Run the same offline client tests against the unpacked wheel, outside the checkout.
+            subprocess.run(
+                [sys.executable, str(Path(__file__).resolve().with_name("test_openai_client.py"))],
+                cwd=root,
+                env={**os.environ, "PYTHONPATH": str(package_root),
+                     "VIDEONOTE_DATA_DIR": str(root / "client-data"),
+                     "VIDEONOTE_CONFIG_DIR": str(root / "client-data" / "config")},
+                check=True,
+            )
         asyncio.run(smoke(package_root, root / "data"))
 
 

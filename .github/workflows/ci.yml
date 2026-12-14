@@ -39,7 +39,8 @@ jobs:
         run: |
           uv build --no-sources --build-constraints tools/release-constraints.txt
           uv run --frozen python tests/verify_distribution.py
-          uv run python tests/mcp_stdio_smoke.py --wheel dist/videonote-*.whl
+          wheel=$(echo dist/videonote-*.whl)
+          uv run --isolated --no-project --python ${{ matrix.python-version }} --with "$wheel" python tests/mcp_stdio_smoke.py --wheel "$wheel"
       - name: CLI smoke
         run: uv run videonote providers list
       - name: Unit tests
