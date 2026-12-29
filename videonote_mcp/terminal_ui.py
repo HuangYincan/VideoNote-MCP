@@ -7,6 +7,8 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 
+from videonote_mcp.setup_i18n import tr
+
 _dashboard = ContextVar("videonote_dashboard", default=None)
 
 
@@ -85,7 +87,7 @@ def run_check(title, label, work, *, detail="", cancel_event=None) -> str:
         view.run_with_status(label, work, detail=detail, cancel_event=cancel_event, check_title=title)
         return ""
     result = run_with_status(label, work)
-    return "：".join(filter(None, (result.headline, result.detail)))
+    return tr("：").join(filter(None, (result.headline, result.detail)))
 
 
 BACK_KEYS = {"interrupt": [{"key": "escape"}, {"key": "c-c"}]}
@@ -148,7 +150,7 @@ def field(label, value, note="", *, role="value", indent="  ") -> None:
     if view:
         view.facts.append((label, str(value) + note, role))
         return
-    ui_print(indent + paint(label + "：", "label") + paint(value, role) + paint(note, "muted"), file=sys.stdout)
+    ui_print(indent + paint(label + tr("："), "label") + paint(value, role) + paint(note, "muted"), file=sys.stdout)
 
 
 def _width(char):
@@ -195,11 +197,11 @@ def menu_action(label, value, detail="", *, hint="", warning=False):
     }
 
 
-def with_cancel(choices, label="返回"):
+def with_cancel(choices, label=None):
     """Give a dashboard picker a clickable equivalent of Esc, never a saved value."""
     if not active_dashboard():
         return choices
-    return [*choices, {**menu_action(label, None), "command": "cancel"}]
+    return [*choices, {**menu_action(tr("返回") if label is None else label, None), "command": "cancel"}]
 
 
 def prompt_style():
@@ -217,7 +219,7 @@ class _ThemedPrompts:
 
     def confirm(self, *, message, default=False, **kwargs):
         return self.select(message=message, choices=[
-            {"name": "是", "value": True}, {"name": "否", "value": False},
+            {"name": tr("是"), "value": True}, {"name": tr("否"), "value": False},
         ], default=bool(default), **kwargs)
 
     def __getattr__(self, name):
@@ -231,9 +233,9 @@ class _ThemedPrompts:
                 kwargs.setdefault("max_height", "70%")
                 kwargs.setdefault("cycle", False)
                 if name == "select":
-                    kwargs.setdefault("long_instruction", "↑↓ 移动    Enter 确认    Esc 返回")
+                    kwargs.setdefault("long_instruction", tr("↑↓ 移动    Enter 确认    Esc 返回"))
                 else:
-                    kwargs.setdefault("instruction", "↑↓ 移动 · 空格勾选 · Enter 应用 · Esc 取消")
+                    kwargs.setdefault("instruction", tr("↑↓ 移动 · 空格勾选 · Enter 应用 · Esc 取消"))
             return factory(*args, **kwargs)
 
         return themed
@@ -266,7 +268,7 @@ def checkbox(message: str, choices: list[dict], *, inq=None) -> list:
     inq = inq or prompts()
     if inq:
         return inq.checkbox(message=message, choices=choices, keybindings=BACK_KEYS,
-                            instruction="↑↓ 移动 · 空格勾选 · Enter 应用 · Esc 取消",
+                            instruction=tr("↑↓ 移动 · 空格勾选 · Enter 应用 · Esc 取消"),
                             raise_keyboard_interrupt=True).execute()
     return _plain_checkbox(message, choices)
 
@@ -276,7 +278,7 @@ def _plain_checkbox(message, choices):
         mark = "✓" if choice.get("enabled") else " "
         print(paint(f"  {index}. [{mark}] {choice['name']}", "success" if choice.get("enabled") else "info"), file=sys.stdout)
     while True:
-        answer = input(message + "  ·  逗号分隔，回车保留，0 清空，q 取消 > ").strip()
+        answer = input(message + tr("  ·  逗号分隔，回车保留，0 清空，q 取消 > ")).strip()
         if answer.lower() == "q":
             raise KeyboardInterrupt
         if not answer:
@@ -289,7 +291,7 @@ def _plain_checkbox(message, choices):
                 return [choices[index]["value"] for index in indexes]
         except ValueError:
             pass
-        print(paint("请输入列表中的序号。", "warning"), file=sys.stdout)
+        print(paint(tr("请输入列表中的序号。"), "warning"), file=sys.stdout)
 
 
 def select(message: str, choices: list[dict], default=None, *, inq=None):
@@ -305,14 +307,14 @@ def _plain_select(message, choices, default):
         mark = "*" if choice["value"] == default else " "
         print(f" {mark} {index}. {choice['name']}", file=sys.stdout)
     while True:
-        answer = input(f"{message}  ·  0 返回 > ").strip()
+        answer = input(tr("{0}  ·  0 返回 > ", message)).strip()
         if answer.lower() in ("0", "q"):
             raise KeyboardInterrupt
         if not answer and default is not None:
             return default
         if answer.isdigit() and 1 <= int(answer) <= len(choices):
             return choices[int(answer) - 1]["value"]
-        print("请输入列表中的序号。", file=sys.stdout)
+        print(tr("请输入列表中的序号。"), file=sys.stdout)
 
 
 def confirm(message: str, default: bool = False, *, inq=None) -> bool:
@@ -332,7 +334,7 @@ def _plain_confirm(message, default):
             return answer in ("y", "yes")
         if answer == "q":
             raise KeyboardInterrupt
-        print("请输入 y 或 n。", file=sys.stdout)
+        print(tr("请输入 y 或 n。"), file=sys.stdout)
 
 
 class _PlainPrompt:

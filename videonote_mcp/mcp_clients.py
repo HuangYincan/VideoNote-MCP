@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from videonote_mcp import json_config
+from videonote_mcp.setup_i18n import tr
 
 
 @dataclass(frozen=True)
@@ -87,7 +88,7 @@ class Client:
                 parent[key] = {}
             parent = parent[key]
             if not isinstance(parent, Mapping):
-                raise ConfigError(f"MCP 配置必须为对象，保留原文件：{self.path}")
+                raise ConfigError(tr("MCP 配置必须为对象，保留原文件：{0}", self.path))
         return parent
 
     def editable_document(self, raw, document):
@@ -133,18 +134,18 @@ class Client:
             return False
         policy = document.get("mcp", {})
         if not isinstance(policy, Mapping):
-            raise ConfigError("Gemini CLI 的 mcp 设置必须为对象")
+            raise ConfigError(tr("Gemini CLI 的 mcp 设置必须为对象"))
         allowed, excluded = policy.get("allowed"), policy.get("excluded", [])
         for values in (allowed, excluded):
             if values is not None and (not isinstance(values, list) or not all(isinstance(v, str) for v in values)):
-                raise ConfigError("Gemini CLI 的 mcp.allowed / excluded 必须为字符串列表")
+                raise ConfigError(tr("Gemini CLI 的 mcp.allowed / excluded 必须为字符串列表"))
         name = name.lower().strip()
         return ((allowed is not None and name not in [v.lower().strip() for v in allowed])
                 or name in [v.lower().strip() for v in (excluded or [])])
 
     def is_enabled(self, entry, document, enablement=None):
         if self.spec.enabled_key and not isinstance(entry.get(self.spec.enabled_key, True), bool):
-            raise ConfigError(f"{self.name} 的 MCP 启用标记必须为布尔值；保留原配置")
+            raise ConfigError(tr("{0} 的 MCP 启用标记必须为布尔值；保留原配置", self.name))
         if self.key == "gemini-cli":
             name = next((name for name, value in self.servers(document).items() if value == entry), "videonote")
             if self.policy_blocked(name, document):
@@ -153,7 +154,7 @@ class Client:
                 _, enablement = self.read_enablement()
             state = enablement.get(name.lower().strip(), {})
             if not isinstance(state, dict) or not isinstance(state.get("enabled", True), bool):
-                raise ConfigError("Gemini CLI 的 MCP 启用状态无效；保留原文件")
+                raise ConfigError(tr("Gemini CLI 的 MCP 启用状态无效；保留原文件"))
             return state.get("enabled", True)
         if self.key == "grok-build":
             return entry.get("enabled", True) is not False and not any(name in document.get("disabled_mcp_servers", [])
@@ -168,7 +169,7 @@ class Client:
         if self.key == "grok-build":
             disabled = document.get("disabled_mcp_servers", [])
             if not isinstance(disabled, list):
-                raise ConfigError("disabled_mcp_servers 必须为列表；保留原配置")
+                raise ConfigError(tr("disabled_mcp_servers 必须为列表；保留原配置"))
             disabled = [value for value in disabled if value != name]
             if not enabled:
                 disabled.append(name)
@@ -253,10 +254,10 @@ def clients(platform: str, home: Path, env: dict, which=shutil.which) -> list[Cl
             alternate = opencode_root / "opencode.jsonc"
             if alternate.is_file():
                 if opencode_path.is_file():
-                    opencode_issue = "OpenCode 同时存在 opencode.json 和 opencode.jsonc，请用 OPENCODE_CONFIG 明确目标配置"
+                    opencode_issue = tr("OpenCode 同时存在 opencode.json 和 opencode.jsonc，请用 OPENCODE_CONFIG 明确目标配置")
                 opencode_path = alternate
         except OSError:
-            opencode_issue = "无法检查 OpenCode 配置，请核对目录权限或设置 OPENCODE_CONFIG"
+            opencode_issue = tr("无法检查 OpenCode 配置，请核对目录权限或设置 OPENCODE_CONFIG")
     pi_root = Path(env.get("PI_CODING_AGENT_DIR") or home / ".pi" / "agent")
     targets = [
         ("claude-code", claude_config, "claude"),
@@ -290,20 +291,20 @@ def read_config(client: Client) -> tuple[bytes | None, dict]:
     except FileNotFoundError:
         return None, {}
     except OSError as exc:
-        raise ConfigError(f"无法读取 {client.path}（{type(exc).__name__}）") from exc
+        raise ConfigError(tr("无法读取 {0}（{1}）", client.path, type(exc).__name__)) from exc
     try:
         text = raw.decode("utf-8-sig")
         reader = tomllib.loads if client.spec.toml else json_config.loads if client.spec.jsonc else json_config.strict_loads
         document = reader(text) if text.strip() else {}
     except (ValueError, UnicodeError) as exc:
-        raise ConfigError(f"配置无法解析，保留原文件：{client.path}") from exc
+        raise ConfigError(tr("配置无法解析，保留原文件：{0}", client.path)) from exc
     if not isinstance(document, dict):
-        raise ConfigError(f"MCP 配置必须为对象，保留原文件：{client.path}")
+        raise ConfigError(tr("MCP 配置必须为对象，保留原文件：{0}", client.path))
     client.servers(document)
     if client.key == "grok-build":
         disabled = document.get("disabled_mcp_servers", [])
         if not isinstance(disabled, list) or not all(isinstance(name, str) for name in disabled):
-            raise ConfigError("disabled_mcp_servers 必须为字符串列表；保留原配置")
+            raise ConfigError(tr("disabled_mcp_servers 必须为字符串列表；保留原配置"))
     return raw, document
 
 
@@ -338,7 +339,7 @@ def plugin_enabled(client: Client, document: dict) -> bool:
         except FileNotFoundError:
             return False
         except (OSError, ValueError, AttributeError) as exc:
-            raise ConfigError("无法检查 Claude 插件设置；请先核对 settings.json") from exc
+            raise ConfigError(tr("无法检查 Claude 插件设置；请先核对 settings.json")) from exc
     return False
 
 
@@ -349,7 +350,7 @@ def inspect(client: Client, desired: dict) -> State:
     servers = client.servers(document)
     aliases = [name for name, entry in servers.items() if client.is_videonote(entry)]
     if len(aliases) > 1:
-        raise ConfigError(f"{client.name} 已有多份 VideoNote 注册；请先手动核对")
+        raise ConfigError(tr("{0} 已有多份 VideoNote 注册；请先手动核对", client.name))
     name = aliases[0] if aliases else "videonote"
     if "videonote" in servers and "videonote" not in aliases:
         return State(raw, document, "videonote", "conflict")
@@ -365,11 +366,11 @@ def inspect(client: Client, desired: dict) -> State:
             result = subprocess.run([client.cli, "--help"], capture_output=True, text=True,
                                     encoding="utf-8", errors="replace", timeout=5)
         except (OSError, subprocess.TimeoutExpired) as exc:
-            raise ConfigError("无法核对 Pi 的原生 MCP 支持；请升级 Pi 后重试") from exc
+            raise ConfigError(tr("无法核对 Pi 的原生 MCP 支持；请升级 Pi 后重试")) from exc
         if result.returncode or not re.search(r"(?mi)^\s*(?:pi\s+)?mcp(?:\s|$)", result.stdout):
-            raise ConfigError("此 Pi 版本未确认支持原生 MCP；请升级后重试，不自动安装第三方扩展")
+            raise ConfigError(tr("此 Pi 版本未确认支持原生 MCP；请升级后重试，不自动安装第三方扩展"))
     if client.policy_blocked(name, document):
-        raise ConfigError("Gemini CLI 的 mcp.allowed / excluded 阻止此注册；请先在 Agent 中调整")
+        raise ConfigError(tr("Gemini CLI 的 mcp.allowed / excluded 阻止此注册；请先在 Agent 中调整"))
     if client.key == "gemini-cli":
         client.is_enabled(entry or client.native_entry(desired), document)
     elif entry is not None:
@@ -393,7 +394,7 @@ def check_unchanged(path: Path, raw: bytes | None) -> None:
     except FileNotFoundError:
         current = None
     if current != raw:
-        raise ConfigError("客户端配置在安装期间发生变化；请重新预览后安装")
+        raise ConfigError(tr("客户端配置在安装期间发生变化；请重新预览后安装"))
 
 
 def write_config(client: Client, state: State, desired: dict) -> Path | None:
@@ -410,7 +411,7 @@ def write_config(client: Client, state: State, desired: dict) -> Path | None:
         if key != client.spec.env_key:
             entry[key] = value
     if not isinstance(entry.get(client.spec.env_key, {}), Mapping):
-        raise ConfigError("已有 env 不是对象；保留原配置")
+        raise ConfigError(tr("已有 env 不是对象；保留原配置"))
     if client.spec.env_key not in entry:
         entry[client.spec.env_key] = {}
     entry[client.spec.env_key].update(desired["env"])
@@ -430,7 +431,7 @@ def save_document(client: Client, raw: bytes | None, document) -> Path | None:
         # Parse the final text before touching the original file.
         (tomllib.loads if client.spec.toml else json_config.loads if client.spec.jsonc else json_config.strict_loads)(content)
     except (ValueError, UnicodeError) as exc:
-        raise ConfigError(f"配置编辑无法通过核对，保留原文件：{client.path}") from exc
+        raise ConfigError(tr("配置编辑无法通过核对，保留原文件：{0}", client.path)) from exc
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     saved = backup(path, raw)
     fd, staged_name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
@@ -449,7 +450,7 @@ def save_document(client: Client, raw: bytes | None, document) -> Path | None:
 
 def register(client: Client, state: State, desired: dict) -> Path | None:
     if state.status in ("plugin", "conflict"):
-        raise ConfigError("已有插件或同名其它服务；请手动核对，不自动覆盖")
+        raise ConfigError(tr("已有插件或同名其它服务；请手动核对，不自动覆盖"))
     if state.status == "same":
         check_unchanged(client.path, state.raw)
         return None
@@ -469,16 +470,16 @@ def register(client: Client, state: State, desired: dict) -> Path | None:
             result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8",
                                     errors="replace", timeout=30)
         except (OSError, subprocess.TimeoutExpired) as exc:
-            raise ConfigError(f"{client.name} 注册命令失败（{type(exc).__name__}）；备份：{saved}") from exc
+            raise ConfigError(tr("{0} 注册命令失败（{1}）；备份：{2}", client.name, type(exc).__name__, saved)) from exc
         if result.returncode != 0:
             # A client's errors can include its existing secrets. Do not echo.
-            raise ConfigError(f"{client.name} 注册失败（退出码 {result.returncode}）；备份：{saved}")
+            raise ConfigError(tr("{0} 注册失败（退出码 {1}）；备份：{2}", client.name, result.returncode, saved))
     else:
         if client.key == "claude-code" and not client.cli:
-            raise ConfigError("未找到 claude CLI；请先安装 Claude Code 或选择其他客户端")
+            raise ConfigError(tr("未找到 claude CLI；请先安装 Claude Code 或选择其他客户端"))
         saved = write_config(client, state, desired)
     _, document = read_config(client)
     entry = client.servers(document).get(state.name, {})
     if not isinstance(entry, dict) or not matches(client.normalized_entry(entry), desired):
-        raise ConfigError(f"{client.name} 注册后的配置未通过核对；备份：{saved}")
+        raise ConfigError(tr("{0} 注册后的配置未通过核对；备份：{1}", client.name, saved))
     return saved

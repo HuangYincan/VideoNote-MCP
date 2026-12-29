@@ -7,6 +7,7 @@ from urllib.error import HTTPError, URLError
 import pytest
 
 from videonote_mcp import __version__, setup_about
+from videonote_mcp.setup_i18n import setup_language
 
 
 @pytest.mark.parametrize(("current", "latest", "comparison"), [
@@ -28,7 +29,7 @@ def test_check_update_compares_published_versions(monkeypatch, current, latest, 
     b"no json", b"[]", b"{}", b'{"info":null}', b'{"info":{"version":3}}',
     b'{"info":{"version":"bad version"}}',
     b'{"info":{"version":"' + b"1" * 129 + b'"}}',
-    b"x" * (setup_about.MAX_RESPONSE_BYTES + 1),
+    pytest.param(b"x" * (setup_about.MAX_RESPONSE_BYTES + 1), id="oversized-response"),
 ])
 def test_invalid_response_is_actionable(monkeypatch, payload):
     class BoundedResponse(io.BytesIO):
@@ -39,11 +40,13 @@ def test_invalid_response_is_actionable(monkeypatch, payload):
     monkeypatch.setattr(setup_about, "urlopen", lambda *a, **k: BoundedResponse(payload))
     with pytest.raises(setup_about.UpdateCheckError, match="版本信息无效"):
         setup_about.check_update()
+    with setup_language("en"), pytest.raises(setup_about.UpdateCheckError, match="invalid version"):
+        setup_about.check_update()
 
 
 @pytest.mark.parametrize("error", [
     TimeoutError("proxy password"), URLError("proxy password"),
-    HTTPError("https://user:password@proxy", 503, "proxy password", {}, None),
+    HTTPError("https://user:password@proxy", 503, "proxy password", {}, io.BytesIO()),
 ])
 def test_network_errors_are_safe_and_retryable(monkeypatch, error):
     def fetch(*args, **kwargs):
@@ -51,6 +54,9 @@ def test_network_errors_are_safe_and_retryable(monkeypatch, error):
 
     monkeypatch.setattr(setup_about, "urlopen", fetch)
     with pytest.raises(setup_about.UpdateCheckError, match="无法连接 PyPI") as caught:
+        setup_about.check_update()
+    assert "password" not in str(caught.value)
+    with setup_language("en"), pytest.raises(setup_about.UpdateCheckError, match="reach PyPI") as caught:
         setup_about.check_update()
     assert "password" not in str(caught.value)
 

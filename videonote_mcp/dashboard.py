@@ -27,6 +27,7 @@ from prompt_toolkit.utils import get_cwidth
 from prompt_toolkit.widgets import TextArea
 
 from videonote_mcp import __version__
+from videonote_mcp.setup_i18n import tr
 from videonote_mcp.terminal_ui import CheckResult, Navigate
 
 STYLE = Style.from_dict(
@@ -197,7 +198,7 @@ class Dashboard:
                     self.activity.detail = text
                 else:
                     self.notes += (text,)
-                if text.startswith(("✓", "⚠", "✗", "已取消", "未保存")):
+                if text.startswith(("✓", "⚠", "✗", tr("已取消"), tr("未保存"))):
                     self.feedback = text
 
     def _prompt(self, kind, **kwargs):
@@ -214,12 +215,12 @@ class Dashboard:
 
     def text(self, message, default="", **kwargs):
         return SimpleNamespace(
-            execute=lambda: self.form("编辑设置", [(message, default, False)])[0]
+            execute=lambda: self.form(tr("编辑设置"), [(message, default, False)])[0]
         )
 
     def secret(self, message, **kwargs):
         return SimpleNamespace(
-            execute=lambda: self.form("密钥输入", [(message, "", True)])[0]
+            execute=lambda: self.form(tr("密钥输入"), [(message, "", True)])[0]
         )
 
     def form(self, message, fields):
@@ -240,20 +241,20 @@ class Screen:
         if kind == "confirm":
             default = bool(default)
             self.choices = self.choices or [
-                {"name": "是", "value": True, "secondary": True},
-                {"name": "否", "value": False, "secondary": True},
+                {"name": tr("是"), "value": True, "secondary": True},
+                {"name": tr("否"), "value": False, "secondary": True},
             ]
         elif kind in ("checkbox", "form"):
             self.choices.extend(
                 [
                     {
-                        "name": "应用",
+                        "name": tr("应用"),
                         "value": None,
                         "secondary": True,
                         "command": "apply",
                     },
                     {
-                        "name": "取消",
+                        "name": tr("取消"),
                         "value": None,
                         "secondary": True,
                         "command": "cancel",
@@ -424,7 +425,7 @@ class Screen:
                 "ok"
                 if note.startswith("✓")
                 else "warn"
-                if note.startswith(("⚠", "✗", "未保存", "操作失败"))
+                if note.startswith(("⚠", "✗", tr("未保存"), tr("操作失败")))
                 else "hint"
             )
             notes.extend([[("class:" + role, s)] for s in wrap(note, pane)])
@@ -433,7 +434,7 @@ class Screen:
     def _buttons(self, right, pane, height):
         """Keep actions on one fixed row, independent of card pages and scrolling."""
         dismiss = self.kind == "progress"
-        tools = [{"name": "返回"}] if dismiss else self.choices[self.primary :]
+        tools = [{"name": tr("返回")}] if dismiss else self.choices[self.primary :]
         if not tools:
             return
         labels = [
@@ -579,7 +580,7 @@ class Screen:
             bottom -= 4
         notes = self._details(pane)
         if self.kind == "form":
-            line(3, "hint", self.message if len(self.fields) > 1 else "编辑设置")
+            line(3, "hint", self.message if len(self.fields) > 1 else tr("编辑设置"))
             for i, (label, _, _) in enumerate(self.fields):
                 focused = (
                     self.entries
@@ -597,10 +598,10 @@ class Screen:
         elif self.message not in (
             self.ui.section,
             self.ui.section.partition("  ")[2],
-            "选择设置",
-            "选择操作",
-            "转写设置",
-            "确认安装计划",
+            tr("选择设置"),
+            tr("选择操作"),
+            tr("转写设置"),
+            tr("确认安装计划"),
         ):
             confirm = self.kind == "confirm"
             prompt = list(wrap(self.message, pane - 4 if confirm else pane))
@@ -650,7 +651,7 @@ class Screen:
     def render(self, width, height):
         ui = self.ui
         if not usable(width, height):
-            return [("class:warn", fit("请放大窗口至 54 × 18 以上", width))]
+            return [("class:warn", fit(tr("请放大窗口至 54 × 18 以上"), width))]
         rail = rail_width(width)
         qr = ui.activity.qr if self.kind == "progress" else ()
         if qr and len(qr[0]) > width - rail - 4:
@@ -670,7 +671,7 @@ class Screen:
                 if ui.section == "正在安装"
                 else 1
             )
-        title = "安装向导" if install else "设置"
+        title = "安装向导" if install else tr("设置")
         left = [("rail", "", None)] * height
         if rail:
             left[1] = ("brand", "  VideoNote", None)
@@ -703,12 +704,12 @@ class Screen:
             items = []
             status = self._progress(line, right, pane, height, qr)
         elif self.home:
-            line(1, "title", "设置概览")
+            line(1, "title", tr("设置概览"))
             line(
                 3,
                 "hint",
                 self.choices[self.index].get("hint")
-                or "选择左侧分类，或点击卡片进入设置。",
+                or tr("选择左侧分类，或点击卡片进入设置。"),
             )
             # Navigation owns the order and targets. Missing status text must never hide an entry.
             items = [
@@ -739,53 +740,53 @@ class Screen:
         cancel = (
             install
             or self.kind in ("form", "checkbox", "confirm")
-            or (self.choices and self.choices[-1]["name"] == "取消")
+            or (self.choices and self.choices[-1]["name"] == tr("取消"))
         )
-        escape = "退出" if self.home else "取消" if cancel else "返回"
+        escape = tr("退出") if self.home else tr("取消") if cancel else tr("返回")
         if self.kind == "progress":
             event = ui.activity.cancel_event
             if ui.activity.result:
-                keys = "Enter 或 Esc 返回"
+                keys = tr("Enter 或 Esc 返回")
             elif event is None:
                 keys = (
-                    "完成后在此显示结果"
+                    tr("完成后在此显示结果")
                     if ui.activity.check_title
-                    else "完成后自动返回"
+                    else tr("完成后自动返回")
                 )
             elif event.is_set():
-                keys = "正在取消，请稍候…"
+                keys = tr("正在取消，请稍候…")
             else:
-                keys = "Esc 取消" + (f"   {status}" if status else "")
+                keys = tr("Esc 取消") + (f"   {status}" if status else "")
         elif self.index >= self.primary and not self._editing():
-            keys = "←→ 选择   " if len(self.choices) - self.primary > 1 else ""
+            keys = tr("←→ 选择   ") if len(self.choices) - self.primary > 1 else ""
             if self.fields:
-                keys += "↑ 回输入框   "
+                keys += tr("↑ 回输入框   ")
             elif self.primary and pane >= 44:
-                keys += "↑ 回卡片   "
-            keys += f"Enter 确认   Esc {escape}"
+                keys += tr("↑ 回卡片   ")
+            keys += tr("Enter 确认   Esc {0}", escape)
         elif self.kind == "form":
             keys = (
-                "↑↓ 切换字段   ←→ 移动光标   Enter 提交   Esc 取消"
+                tr("↑↓ 切换字段   ←→ 移动光标   Enter 提交   Esc 取消")
                 if pane >= 51
-                else "↑↓ 切换  Enter 提交  Esc 取消"
+                else tr("↑↓ 切换  Enter 提交  Esc 取消")
             )
         elif self.kind == "checkbox":
-            keys = f"方向键移动  空格勾选  Enter 应用 {len(self.checked)} 项  Esc 取消"
+            keys = tr("方向键移动  空格勾选  Enter 应用 {0} 项  Esc 取消", len(self.checked))
             if get_cwidth(keys) + 2 > pane:
-                keys = "↑↓←→ 移动  空格勾选  Enter 应用  Esc 取消"
+                keys = tr("↑↓←→ 移动  空格勾选  Enter 应用  Esc 取消")
         elif self.home:
-            keys = "方向键移动   Enter 进入   Esc 退出"
+            keys = tr("方向键移动   Enter 进入   Esc 退出")
         else:
-            keys = f"方向键移动   Enter 确认   Esc {escape}"
+            keys = tr("方向键移动   Enter 确认   Esc {0}", escape)
         if (
             self.index < self.primary < len(self.choices)
             and self.page_size < self.primary
         ):
-            keys += "   End 底栏"
+            keys += tr("   End 底栏")
             if self.kind == "checkbox" and get_cwidth(keys) + 2 > pane:
-                keys = "↑↓←→ 空格勾选 Enter 应用 Esc 取消 End 底栏"
+                keys = tr("↑↓←→ 空格勾选 Enter 应用 Esc 取消 End 底栏")
         if get_cwidth(keys) + 2 > pane:
-            keys = " ".join(keys.replace("方向键移动", "↑↓←→").split())
+            keys = " ".join(keys.replace(tr("方向键移动"), "↑↓←→").split())
         line(height - 1, "foot", "  " + keys)
         fragments = []
         for y, row in enumerate(right):
@@ -817,7 +818,7 @@ class Screen:
             role = "passed" if result.headline.startswith("✓") else "attention"
             line(y, "value", "")
             line(y + 1, role, f"  {result.headline}")
-            line(y + 2, "value", f"     用时 {timer}")
+            line(y + 2, "value", tr("     用时 {0}", timer))
             line(y + 3, "value", "")
             lines = list(wrap(result.detail, pane))
             keep = height - y - 9
@@ -826,19 +827,19 @@ class Screen:
             for i, detail in enumerate(lines[self.scroll : self.scroll + keep], y + 5):
                 line(i, "hint", detail, partial(self._click, "notes", 0))
             if self.scrollable:
-                line(height - 2, "hint", "↑↓ 滚动查看详情")
+                line(height - 2, "hint", tr("↑↓ 滚动查看详情"))
             return
         cancel = activity.cancel_event
         if cancel is not None and cancel.is_set():
-            line(5, "hint", "正在结束当前请求…")
+            line(5, "hint", tr("正在结束当前请求…"))
             return
         if qr:
             if len(qr) + 1 > height or len(qr[0]) > pane:
-                line(4, "warn", "窗口太小，无法完整显示二维码。")
+                line(4, "warn", tr("窗口太小，无法完整显示二维码。"))
                 line(
                     6,
                     "hint",
-                    f"请将窗口放大到至少 {max(54, len(qr[0]) + 4)} 列 × {len(qr) + 1} 行。",
+                    tr("请将窗口放大到至少 {0} 列 × {1} 行。", max(54, len(qr[0]) + 4), len(qr) + 1),
                 )
                 return
             # Never crop a QR code or wrap a line into the next row.
@@ -851,7 +852,7 @@ class Screen:
             return activity.detail if top < 2 else ""
         line(y, "value", "")
         line(y + 1, "card", f"  {spinner}  {activity.label}")
-        line(y + 2, "value", f"     已用时 {timer}")
+        line(y + 2, "value", tr("     已用时 {0}", timer))
         line(y + 3, "value", "")
         for i, detail in enumerate(wrap(activity.detail, pane), y + 5):
             if i >= height - 1:
@@ -875,7 +876,7 @@ class Screen:
             if cancel is not None:
                 cancel.set()
             else:
-                activity.detail = "此步骤需要等待完成，结果会自动显示。"
+                activity.detail = tr("此步骤需要等待完成，结果会自动显示。")
 
         @kb.add("enter", eager=True)
         def dismiss(event):

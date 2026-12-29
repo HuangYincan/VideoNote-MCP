@@ -60,15 +60,17 @@ Xiaohongshu, Douyin, Kuaishou, TikTok and YouTube can use timestamped descriptio
 
 For Xiaohongshu and Douyin, you can paste the app's share text with a single link. Keep the original Xiaohongshu short URL. If Douyin's metadata endpoint is unavailable, VideoNote can read the public post in a temporary Chrome, Edge or Chromium session. Login requirements and expired links can still prevent access.
 
-Run `videonote setup` to open the settings dashboard. Cards show current settings. Buttons along the bottom let you test a model, refresh a list, or go back. Click a card or button, or use the arrow keys to move and Enter to confirm. Esc goes back or exits from the home screen.
+Run `videonote setup --lang en` to open settings in English. Set `VIDEONOTE_UI_LANG=en` for future sessions. The default is Chinese and `--lang zh` overrides the environment. This changes the setup interface only. Your notes, transcripts and saved settings keep their original values.
 
-Press Down from the last row of cards to reach the buttons, or press End to jump there from a long list. Press Up to return to the same card. Space toggles a checkbox. In forms, Up, Down, or Tab switches fields and Left or Right moves the cursor. Run `videonote setup --plain` for numbered menus.
+Cards show current settings. Buttons along the bottom let you test a model, refresh a list, or go back. Click a card or button, or use the arrow keys to move and Enter to confirm. Esc goes back or exits from the home screen.
 
-Open **Agent 管理 (Manage agents)** to see one card per detected agent and its VideoNote status. Choose an agent to connect, update, disable, restore, remove, or inspect its registration. The dashboard labels entries found only through configuration files. Use the toolbar to add a missing agent, manage several at once, or rescan.
+Press Down from the last row of cards to reach the buttons, or press End to jump there from a long list. Press Up to return to the same card. Space toggles a checkbox. In forms, Up, Down, or Tab switches fields and Left or Right moves the cursor. Run `videonote setup --lang en --plain` for numbered menus.
+
+Open **Agents** to see one card per detected agent and its VideoNote status. Choose an agent to connect, update, disable, restore, remove, or inspect its registration. The dashboard labels entries found only through configuration files. Use the toolbar to add a missing agent, manage several at once, or rescan.
 
 Update checks and auxiliary model tests show their result on the same page until you press Enter, press Esc, or click Back. QR sign-in and model downloads also show progress inside the wizard.
 
-Open **视频理解 → 辅助模型** (Video understanding → Auxiliary model) and select the current agent alone (default), native WeMM GGUF weights, the Google Gemini API, a loopback server, or a remote HTTPS server. Run `videonote wemm list` to check model files and test GPU compute. See the [WeMM build guide](docs/04-使用手册.md#wemm-的-gpu-加速) for Apple Metal, Linux / WSL2 CUDA, and CPU builds. For a compatible gateway, enter its API base URL and key, then select a model or type a custom ID. Chat Completions and Responses support sampled images with captions or text only. Native MP4 upload requires an explicit video protocol. [Configuration guide (Chinese)](docs/04-使用手册.md#视频理解与素材策略).
+Open **Video → Auxiliary model** and select the current agent alone (default), native WeMM GGUF weights, the Google Gemini API, a loopback server, or a remote HTTPS server. Run `videonote wemm list` to check model files and test GPU compute. See the [WeMM build guide](docs/04-使用手册.md#wemm-的-gpu-加速) for Apple Metal, Linux / WSL2 CUDA, and CPU builds. For a compatible gateway, enter its API base URL and key, then select a model or type a custom ID. Chat Completions and Responses support sampled images with captions or text only. Native MP4 upload requires an explicit video protocol. [Configuration guide (Chinese)](docs/04-使用手册.md#视频理解与素材策略).
 
 ## Export Formats
 
@@ -191,7 +193,7 @@ Solid lines show the default flow: `prepare_note_material` prepares the pack, an
 
 ## Task Management
 
-Run `videonote setup` and open Task Management to browse or clean up tasks by name. For matching titles, check the creation time, source platform and short ID. The default cleanup option keeps the note, its screenshots and the task record.
+Run `videonote setup --lang en` and open **Tasks** to browse or clean up tasks by name. For matching titles, check the creation time, source platform and short ID. The default cleanup option keeps the note, its screenshots and the task record.
 
 One folder per task `note_results/{task_id}/`: `raw/` (downloaded media) + `gen/` (transcript/note/frames/exports) + control files; a **global task index** lives in the SQLite `video_tasks` table (with semantic titles). `list_tasks` enumerates all tasks (identify by semantic title), `cleanup(task_id, dry_run=True)` inspects a task before cleanup, `cleanup` does per-task / global cleanup (config & models kept by default), and `health_check` verifies FFmpeg / database / whisper readiness.
 

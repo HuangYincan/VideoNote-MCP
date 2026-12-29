@@ -27,6 +27,7 @@ from videonote_mcp.mcp_clients import (
     inspect,
     register,
 )
+from videonote_mcp.setup_i18n import tr
 from videonote_mcp.terminal_ui import (
     active_dashboard,
     checkbox,
@@ -67,7 +68,7 @@ def find_runner(name: str) -> str:
         candidate = directory / executable
         if candidate.is_file() and os.access(candidate, os.X_OK):
             return str(candidate)
-    raise ConfigError(f"未找到 {name}；请先安装 uv 并重新打开终端")
+    raise ConfigError(tr("未找到 {0}；请先安装 uv 并重新打开终端", name))
 
 
 def source_root() -> Path | None:
@@ -127,25 +128,25 @@ def runtime_action(runtime: Runtime, action: str, extra: list[str] | None = None
                                 errors="replace", env={**os.environ, **runtime.env},
                                 timeout=90 if action == "probe" else 3600)
     except (OSError, subprocess.TimeoutExpired) as exc:
-        raise ConfigError(f"运行环境准备失败（{type(exc).__name__}）") from exc
+        raise ConfigError(tr("运行环境准备失败（{0}）", type(exc).__name__)) from exc
     if result.returncode:
         if active_dashboard():
             # Never replay uv/stderr: it can contain credentials and signed URLs.
-            reason = "请检查 uv、网络和 Python 环境" if action == "probe" else "请检查模型、磁盘空间和转写设备"
+            reason = tr("请检查 uv、网络和 Python 环境") if action == "probe" else tr("请检查模型、磁盘空间和转写设备")
             diagnostic = result.stderr or ""
             if "Transcription profile changed" in diagnostic or "转写配置在选择后发生变化" in diagnostic:
-                reason = "转写配置发生变化，已保留原文件。请重新运行安装向导"
-            raise ConfigError(f"运行环境 {action} 失败（退出码 {result.returncode}）。{reason}。")
-        raise ConfigError(f"运行环境 {action} 失败（退出码 {result.returncode}）；请查看上方诊断")
+                reason = tr("转写配置发生变化，已保留原文件。请重新运行安装向导")
+            raise ConfigError(tr("运行环境 {0} 失败（退出码 {1}）。{2}。", action, result.returncode, reason))
+        raise ConfigError(tr("运行环境 {0} 失败（退出码 {1}）；请查看上方诊断", action, result.returncode))
     for line in reversed(result.stdout.splitlines()):
         if line.startswith(RESULT_PREFIX):
             try:
                 data = json.loads(line[len(RESULT_PREFIX):])
             except ValueError as exc:
-                raise ConfigError("运行环境返回了无效结果") from exc
+                raise ConfigError(tr("运行环境返回了无效结果")) from exc
             if isinstance(data, dict):
                 return data
-    raise ConfigError("运行环境未返回检查结果")
+    raise ConfigError(tr("运行环境未返回检查结果"))
 
 
 async def verify_mcp(runtime: Runtime) -> None:
@@ -159,7 +160,7 @@ async def verify_mcp(runtime: Runtime) -> None:
                 result = await session.initialize()
                 tools = await session.list_tools()
                 if result.serverInfo.version != __version__ or "health_check" not in {t.name for t in tools.tools}:
-                    raise ConfigError("MCP 握手返回了不匹配的服务版本或工具列表")
+                    raise ConfigError(tr("MCP 握手返回了不匹配的服务版本或工具列表"))
 
 
 def confirm(message: str, default: bool = False) -> bool:
@@ -172,24 +173,24 @@ def confirm(message: str, default: bool = False) -> bool:
 
 
 def choose_clients(available: list, *, inq=None, title="安装向导") -> list:
-    header(title, "1/3  选择 Agent" if title == "安装向导" else "Agent 管理")
+    header(title, "1/3  选择 Agent" if title == "安装向导" else tr("Agent 管理"))
     detected = sorted((client for client in available if client.detected), key=lambda client: not client.installed)
-    choices = [{"name": client.name + ("  仅配置" if not client.installed else ""),
+    choices = [{"name": client.name + (tr("  仅配置") if not client.installed else ""),
                 "value": client.key, "enabled": False} for client in detected]
     undetected = [client for client in available if not client.detected]
     if not choices:
         if not undetected:
             return []
-        message("未检测到 Agent，请手动选择已安装的应用。", "muted")
+        message(tr("未检测到 Agent，请手动选择已安装的应用。"), "muted")
         keys = ["__manual__"]
     else:
         if undetected:
-            manual = menu_action("手动选择", "__manual__", hint="保留已勾选的 Agent，继续添加未检测到的程序。")
+            manual = menu_action(tr("手动选择"), "__manual__", hint=tr("保留已勾选的 Agent，继续添加未检测到的程序。"))
             choices.append({**manual, "enabled": False})
-        message("勾选你平时使用的 Agent，可以多选。", "muted")
-        keys = checkbox("选择 Agent", choices, inq=inq)
+        message(tr("勾选你平时使用的 Agent，可以多选。"), "muted")
+        keys = checkbox(tr("选择 Agent"), choices, inq=inq)
     if "__manual__" in keys:
-        keys += checkbox("手动添加 Agent", [
+        keys += checkbox(tr("手动添加 Agent"), [
             {"name": client.name, "value": client.key, "enabled": False} for client in undetected], inq=inq)
     return [client for client in available if client.key in keys]
 
@@ -286,7 +287,7 @@ def choose_asr(options, hardware, existing: dict, installation: dict, interactiv
     elif choice == "keep" and getattr(options, "dry_run", False):
         _show_asr_profile(existing, installation, env, hardware, profile.config if profile else None)
     if choice not in ("auto", "cpu", "cuda", "mlx", "keep", "skip"):
-        raise ConfigError("转写方案必须是 auto / cpu / cuda / mlx / keep / skip")
+        raise ConfigError(tr("转写方案必须是 auto / cpu / cuda / mlx / keep / skip"))
     if choice == "auto":
         choice = hardware.recommended
     old_device = installation.get("env", {}).get("VIDEONOTE_TRANSCRIBER_DEVICE")
@@ -298,12 +299,12 @@ def choose_asr(options, hardware, existing: dict, installation: dict, interactiv
         engine = "mlx-whisper" if choice == "mlx" else "fast-whisper"
         device = "cpu" if choice == "mlx" else choice
     if engine not in ENGINES:
-        raise ConfigError("现有转写引擎无法识别；请先在 setup 中核对设置")
+        raise ConfigError(tr("现有转写引擎无法识别；请先在 setup 中核对设置"))
     if engine == "mlx-whisper" and not hardware.mlx_supported:
-        raise ConfigError("mlx-whisper 需要 macOS 14+、Apple Silicon 和原生 ARM Python")
+        raise ConfigError(tr("mlx-whisper 需要 macOS 14+、Apple Silicon 和原生 ARM Python"))
     size = options.model or values["size"][0]
     if not isinstance(size, str) or not size:
-        raise ConfigError("现有模型尺寸无效；请用 --model 指定")
+        raise ConfigError(tr("现有模型尺寸无效；请用 --model 指定"))
     if interactive and engine in ("fast-whisper", "mlx-whisper") and not options.model and choice not in ("keep", "skip"):
         header("安装向导", "2/3  转写模型")
         field("引擎", engine)
@@ -313,7 +314,7 @@ def choose_asr(options, hardware, existing: dict, installation: dict, interactiv
             choices.insert(0, menu_item("现有模型", size, size))
         size = select("选择模型", with_cancel(choices, "取消"), size)
     if device not in (None, "cpu", "cuda"):
-        raise ConfigError("现有计算设备无效；请通过 --asr 重新选择")
+        raise ConfigError(tr("现有计算设备无效；请通过 --asr 重新选择"))
     return engine, size, device, choice == "skip"
 
 
@@ -353,9 +354,9 @@ def run(options) -> int:
         selected = choose_clients(available)
     view = active_dashboard()
     if not selected:
-        message("未选择 Agent，未做更改。", "muted")
+        message(tr("未选择 Agent，未做更改。"), "muted")
         if view and interactive:
-            select("安装向导", [menu_action("退出", "exit")], "exit")
+            select("安装向导", [menu_action(tr("退出"), "exit")], "exit")
         return 0 if options.dry_run or interactive else 1
     root = source_root()
     data_dir, config_dir = directories(root)
@@ -364,7 +365,7 @@ def run(options) -> int:
     existing, installation = profile.settings, profile.installation
     if view and interactive:
         header("安装向导", "2/3  语音转写")
-    hardware = run_with_status("正在检测计算设备…", inspect_hardware) if view else inspect_hardware()
+    hardware = run_with_status(tr("正在检测计算设备…"), inspect_hardware) if view else inspect_hardware()
     engine, size, device, skip_asr = choose_asr(options, hardware, existing, installation, interactive, profile=profile)
     runtime = runtime_for(root, engine, device, options.python,
                           data_config=(data_dir, config_dir), settings_env=profile.environment)
@@ -375,38 +376,38 @@ def run(options) -> int:
     if interactive:
         header("安装向导", "3/3  安装计划")
     elif view:
-        header("配置向导", "Agent 管理 · 安装与更新")
+        header(tr("配置向导"), tr("Agent 管理 · 安装与更新"))
     else:
-        header("安装预览" if options.dry_run else "安装", f"v{__version__}", clear=False)
-        field("硬件", hardware.detail)
-    policy_label = {"source": "源码工作区", "pinned": f"固定版本 {__version__}", "latest": "自动更新"}[update_policy]
+        header(tr("安装预览") if options.dry_run else tr("安装"), f"v{__version__}", clear=False)
+        field(tr("硬件"), hardware.detail)
+    policy_label = {"source": tr("源码工作区"), "pinned": tr("固定版本 {0}", __version__), "latest": tr("自动更新")}[update_policy]
     asr_summary = engine
     if engine in ("fast-whisper", "mlx-whisper"):
         asr_summary += f" / {size} / {device_label(engine, device)}"
-    field("转写", "稍后设置" if skip_asr else asr_summary)
-    field("版本", f"v{__version__} · {policy_label}")
+    field(tr("转写"), tr("稍后设置") if skip_asr else asr_summary)
+    field(tr("版本"), f"v{__version__} · {policy_label}")
     if not interactive and not view:
-        field("MCP 启动命令", json.dumps([registration.command, *registration.args], ensure_ascii=False))
-    field("数据目录", data_dir)
+        field(tr("MCP 启动命令"), json.dumps([registration.command, *registration.args], ensure_ascii=False))
+    field(tr("数据目录"), data_dir)
     if config_dir != data_dir / "config":
-        field("配置目录", config_dir)
+        field(tr("配置目录"), config_dir)
     message("")
     pending, skipped = [], []
     for client in selected:
         try:
             state = inspect(client, registration.entry)
-            status = {"new": "新增注册", "same": "配置相同，跳过", "update": "已有 VideoNote，需更新启动环境",
-                      "conflict": "同名其他服务，跳过", "plugin": "已有 VideoNote 插件，跳过"}[state.status]
+            status = {"new": tr("新增注册"), "same": tr("配置相同，跳过"), "update": tr("已有 VideoNote，需更新启动环境"),
+                      "conflict": tr("同名其他服务，跳过"), "plugin": tr("已有 VideoNote 插件，跳过")}[state.status]
             field(client.name, status, f" — {client.path}" if not interactive and not view else "",
                   role="error" if state.status in ("plugin", "conflict") else "info")
             if state.status in ("plugin", "conflict"):
                 skipped.append(f"{client.name} · {status}")
                 continue
             if client.key == "claude-code" and not client.cli:
-                raise ConfigError("未找到 claude CLI，请先安装 Claude Code")
+                raise ConfigError(tr("未找到 claude CLI，请先安装 Claude Code"))
             if state.status == "update" and not options.replace:
                 if options.dry_run:
-                    message("  更新需要 --replace，或在交互安装中选择更新。", "warning")
+                    message(tr("  更新需要 --replace，或在交互安装中选择更新。"), "warning")
                 elif not interactive or not confirm(f"更新 {client.name} 的 VideoNote 启动环境？"):
                     skipped.append(f"{client.name} · 未确认更新，已保留原配置")
                     continue
@@ -442,13 +443,13 @@ def run(options) -> int:
         download = confirm(f"缺少 {size} 权重时从 Hugging Face 下载？", True)
     if interactive:
         header("安装向导", "正在安装")
-    environment = run_with_status("准备运行环境…", lambda: runtime_action(runtime, "probe"))
+    environment = run_with_status(tr("准备运行环境…"), lambda: runtime_action(runtime, "probe"))
     if environment.get("version") != __version__:
-        raise ConfigError("运行环境版本与安装器不一致；请重新安装同一版本")
+        raise ConfigError(tr("运行环境版本与安装器不一致；请重新安装同一版本"))
     if engine == "fast-whisper" and device == "cuda" and not environment.get("cuda"):
-        raise ConfigError("最终环境无法使用 CUDA；请补齐匹配的运行库，或重新运行 --asr cpu")
+        raise ConfigError(tr("最终环境无法使用 CUDA；请补齐匹配的运行库，或重新运行 --asr cpu"))
     if engine == "mlx-whisper" and not environment.get("mlx"):
-        raise ConfigError("最终环境不满足 MLX 要求；请重新运行 --asr cpu")
+        raise ConfigError(tr("最终环境不满足 MLX 要求；请重新运行 --asr cpu"))
     model_state = {"model_ready": None, "asr_verified": False}
     if not skip_asr:
 
@@ -458,55 +459,55 @@ def run(options) -> int:
             arguments += ["--download"]
         if options.no_verify:
             arguments += ["--no-verify"]
-        label = f"准备转写配置并下载缺少的 {size} 模型…" if download else "准备转写配置和模型…"
+        label = tr("准备转写配置并下载缺少的 {0} 模型…", size) if download else tr("准备转写配置和模型…")
         model_state = run_with_status(label, lambda: runtime_action(runtime, "prepare", arguments))
     if not options.no_verify:
         try:
-            run_with_status("验证 MCP 启动与握手…", lambda: asyncio.run(verify_mcp(runtime)))
+            run_with_status(tr("验证 MCP 启动与握手…"), lambda: asyncio.run(verify_mcp(runtime)))
         except Exception as exc:
-            raise ConfigError(f"MCP 启动验证失败（{type(exc).__name__}）；尚未注册客户端。日志：{data_dir / 'logs'}") from exc
+            raise ConfigError(tr("MCP 启动验证失败（{0}）；尚未注册客户端。日志：{1}", type(exc).__name__, data_dir / 'logs')) from exc
     if view:
         if interactive:
             header("安装向导", "3/3  安装结果")
         else:
-            header("配置向导", "Agent 管理 · 安装结果")
+            header(tr("配置向导"), tr("Agent 管理 · 安装结果"))
         for reason in skipped:
             message(f"⚠ {reason}", "warning")
     completed = 0
     for client, state in pending:
         try:
             if view:
-                saved = run_with_status(f"正在注册 {client.name}…", lambda: register(client, state, registration.entry))
+                saved = run_with_status(tr("正在注册 {0}…", client.name), lambda: register(client, state, registration.entry))
             else:
                 saved = register(client, state, registration.entry)
             if saved:
-                field("原配置备份", saved, role="muted")
+                field(tr("原配置备份"), saved, role="muted")
             from videonote_mcp.mcp_clients import read_config
 
             _, final_document = read_config(client)
             final_entry = client.servers(final_document)[state.name]
             completed += 1
-            message(f"✓ {client.name}  " + ("配置已核对" if state.status == "same" else "已注册"), "success")
+            message(f"✓ {client.name}  " + (tr("配置已核对") if state.status == "same" else tr("已注册")), "success")
             if not client.is_enabled(final_entry, final_document):
-                message("  保留了禁用状态；请在 Agent 中启用此服务后使用。", "warning")
+                message(tr("  保留了禁用状态；请在 Agent 中启用此服务后使用。"), "warning")
         except (ConfigError, OSError) as exc:
-            message(f"{client.name}：{exc}", "error", file=sys.stderr)
+            message(tr("{0}：{1}", client.name, exc), "error", file=sys.stderr)
             failed = True
     message("")
-    result_label = "安装完成" if not failed else "部分 Agent 未完成" if completed else "安装未完成"
+    result_label = tr("安装完成") if not failed else tr("部分 Agent 未完成") if completed else tr("安装未完成")
     message(f"{result_label}  ·  {completed}/{len(selected)}", "warning" if failed else "success")
     if completed:
-        message("重启对应的 Agent，在新会话中调用 health_check。", "muted")
+        message(tr("重启对应的 Agent，在新会话中调用 health_check。"), "muted")
     if model_state["model_ready"] is False:
-        message("本地模型未就绪，可在「设置 → 语音转写」下载。", "warning")
+        message(tr("本地模型未就绪，可在「设置 → 语音转写」下载。"), "warning")
     elif skip_asr:
-        message("已跳过转写，可稍后运行 videonote setup。", "muted")
+        message(tr("已跳过转写，可稍后运行 videonote setup。"), "muted")
     elif model_state["asr_verified"]:
-        message("语音转写测试通过。", "success")
+        message(tr("语音转写测试通过。"), "success")
     if not shutil.which("ffmpeg"):
-        message("未找到 FFmpeg：视频下载/处理仍需安装它。", "warning")
+        message(tr("未找到 FFmpeg：视频下载/处理仍需安装它。"), "warning")
     if options.no_verify:
-        message("本次跳过了 ASR 与 MCP 运行验证。", "muted")
+        message(tr("本次跳过了 ASR 与 MCP 运行验证。"), "muted")
     if not failed:
         from app.utils.json_store import write_json_atomic
 

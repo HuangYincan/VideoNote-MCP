@@ -15,6 +15,7 @@ from videonote_mcp import __version__, cli, installer, terminal_ui
 from videonote_mcp.dashboard import Dashboard, Screen
 from videonote_mcp.hardware import Hardware
 from videonote_mcp.mcp_clients import Client
+from videonote_mcp.setup_i18n import setup_language, tr
 
 
 class RecordingOutput(DummyOutput):
@@ -123,6 +124,38 @@ def test_setup_has_six_cards_and_two_clickable_actions(terminal, monkeypatch, tm
     assert cli._login_summary() == "配置待检查" and path.read_text() == "{"
     path.unlink()
     assert cli._login_summary() == "尚未配置" and not path.exists()
+
+
+def test_english_home_and_speech_actions_fit_narrow_terminals(terminal, monkeypatch):
+    monkeypatch.setattr("videonote_mcp.mcp_clients.clients", lambda *_: [])
+    answers = iter(["transcriber", "back", "exit"])
+
+    def inspect(screen):
+        for width in (54, 66, 72, 100):
+            rows = render(screen, width, 18)
+            assert "Esc" in rows[-1] and "…" not in rows[-1]
+            if screen.home:
+                assert "Overview" in rows[1] and "Exit" in rows[-4]
+                assert "Notes/Export" in "".join(rows[5:-4])
+            else:
+                assert "Prep audio" in rows[-4] and "Speakers" in rows[-4]
+                assert "Models" in rows[-4] and "Back" in rows[-4]
+                assert "…" not in rows[-4]
+        answer = next(answers)
+        assert answer in [item["value"] for item in screen.choices]
+        return answer
+
+    monkeypatch.setattr(Screen, "run", inspect)
+    cli._setup_cli(["--lang", "en"])
+    assert not list(answers)
+
+
+def test_english_worker_and_confirm_keep_the_safe_default(terminal):
+    pipe, _ = terminal
+    with setup_language("en"), terminal_ui.interactive_ui() as view:
+        assert terminal_ui.run_with_status("Checking…", lambda: tr("返回")) == "Back"
+        pipe.send_text(ENTER)
+        assert view.confirm(message="Remove?", default=False).execute() is False
 
 
 def test_arrow_keys_checkboxes_and_secret_form(terminal):
