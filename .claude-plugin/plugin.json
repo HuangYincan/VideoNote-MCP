@@ -1,6 +1,6 @@
 {
   "name": "videonote",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Generate AI Markdown notes from video links (Bilibili/YouTube/Douyin/Kuaishou/Xiaoyuzhou/Xiaohongshu/local)",
   "author": {
     "name": "HuangYincan",
