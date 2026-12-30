@@ -5,6 +5,8 @@ import subprocess
 import sys
 from dataclasses import dataclass
 
+from videonote_mcp.setup_i18n import tr
+
 
 @dataclass(frozen=True)
 class Hardware:
@@ -41,7 +43,7 @@ def inspect_hardware() -> Hardware:
         "'cuda': is_ct2_cuda_available()}))"
     )
     cuda = nvidia = False
-    detail = "未检测到可用 CUDA；推荐 CPU"
+    detail = tr("未检测到可用 CUDA；推荐 CPU")
     try:
         probe = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True,
                                encoding="utf-8", errors="replace", timeout=15)
@@ -49,11 +51,11 @@ def inspect_hardware() -> Hardware:
             data = json.loads(probe.stdout.strip().splitlines()[-1])
             cuda, nvidia = bool(data["cuda"]), bool(data["nvidia"])
             if cuda:
-                detail = "CTranslate2 检测到 NVIDIA GPU 和匹配的 CUDA 运行库"
+                detail = tr("CTranslate2 检测到 NVIDIA GPU 和匹配的 CUDA 运行库")
             elif nvidia:
-                detail = "检测到 NVIDIA GPU，但所需 CUDA 运行库不可用；推荐 CPU"
+                detail = tr("检测到 NVIDIA GPU，但所需 CUDA 运行库不可用；推荐 CPU")
     except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, IndexError):
-        detail = "CUDA 检测未完成；推荐 CPU，可手动选择后重新验证"
+        detail = tr("CUDA 检测未完成；推荐 CPU，可手动选择后重新验证")
     if not nvidia and system in ("linux", "win32"):
         try:
             result = subprocess.run(["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
@@ -61,9 +63,9 @@ def inspect_hardware() -> Hardware:
                                     errors="replace", timeout=5)
             nvidia = result.returncode == 0 and bool(result.stdout.strip())
             if nvidia:
-                detail = "检测到 NVIDIA GPU，但当前环境无法确认 CUDA 推理可用；推荐 CPU"
+                detail = tr("检测到 NVIDIA GPU，但当前环境无法确认 CUDA 推理可用；推荐 CPU")
         except (OSError, subprocess.TimeoutExpired):
             pass
     if system == "darwin":
-        detail = "MLX 需要 macOS 14+ 和原生 Apple Silicon Python；当前环境推荐 CPU"
+        detail = tr("MLX 需要 macOS 14+ 和原生 Apple Silicon Python；当前环境推荐 CPU")
     return Hardware(system, machine, False, cuda, nvidia, detail)

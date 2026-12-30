@@ -6,6 +6,7 @@ import re
 from pathlib import Path
 
 from app.utils.local_paths import coerce_local_path
+from videonote_mcp.setup_i18n import display_label, tr
 from videonote_mcp.task_artifacts import read_transcript, validate_task_id
 
 STATUS_LABELS = {
@@ -24,7 +25,7 @@ PLATFORM_LABELS = {
 
 
 def status_label(status: str) -> str:
-    return STATUS_LABELS.get(status, status or "状态未知")
+    return display_label(STATUS_LABELS, status) if status else tr("状态未知")
 
 
 def _read_object(path: Path, warnings: list[str]) -> dict:
@@ -36,7 +37,7 @@ def _read_object(path: Path, warnings: list[str]) -> dict:
         return {}
     except (OSError, ValueError):
         pass
-    warnings.append(f"{path.name} 无法读取或内容损坏，已显示其余可用信息。")
+    warnings.append(tr("{0} 无法读取或内容损坏，已显示其余可用信息。", path.name))
     return {}
 
 
@@ -88,14 +89,14 @@ def task_display_title(task: dict, output_root: Path) -> str:
     """Resolve list labels using the index first, with bounded reads for legacy rows."""
     tid = task.get("task_id")
     if validate_task_id(tid) != tid:
-        raise ValueError("非法 task_id")
+        raise ValueError(tr("非法 task_id"))
     title = _title_text(task.get("title"), task)
     if title:
         return title
     directory = output_root / tid
     gen = directory / "gen"
     if directory.is_symlink():
-        return "未命名任务"
+        return tr("未命名任务")
     markdown, audio = "", {}
     if not gen.is_symlink():
         markdown = _read_prefix(gen / "note.md", 4096).decode("utf-8-sig", errors="ignore")
@@ -123,8 +124,8 @@ def _artifact_title(task: dict, markdown: str, audio: dict, result: dict, source
         except (ValueError, RuntimeError):
             pass
     kind = _text(source.get("kind") or result.get("kind"))
-    label = KIND_LABELS.get(kind, "未命名任务")
-    return f"{PLATFORM_LABELS[platform]} · {label}" if platform in PLATFORM_LABELS else label
+    label = tr(KIND_LABELS.get(kind, "未命名任务"))
+    return f"{tr(PLATFORM_LABELS[platform])} · {label}" if platform in PLATFORM_LABELS else label
 
 
 def _source_from_note(markdown: str) -> str:
@@ -183,7 +184,7 @@ def read_task_details(task: dict, output_root: Path) -> dict:
                 if not markdown:
                     markdown = path.read_text(encoding="utf-8")
         except (OSError, UnicodeError):
-            warnings.append(f"笔记无法读取：{path}")
+            warnings.append(tr("笔记无法读取：{0}", path))
     if not markdown:
         markdown = _text(result.get("markdown"))
 
@@ -199,7 +200,7 @@ def read_task_details(task: dict, output_root: Path) -> dict:
     if not origin:
         origin = _legacy_source(platform, video_id)
         if origin:
-            origin_hint = "根据平台与视频 ID 定位（旧任务未记录提交链接）"
+            origin_hint = tr("根据平台与视频 ID 定位（旧任务未记录提交链接）")
     # The replay sanitizer preserves v/p but removes credentials from historical links.
     if origin.startswith(("http://", "https://")):
         origin = public_replay_url(origin)
@@ -215,7 +216,7 @@ def read_task_details(task: dict, output_root: Path) -> dict:
             if directory.is_dir():
                 files.update(path for path in directory.rglob("*") if path.is_file())
     except OSError:
-        warnings.append("部分任务文件无法列出。")
+        warnings.append(tr("部分任务文件无法列出。"))
     # Include manifest-recorded exports outside gen/, but do not recursively scan arbitrary directories.
     for value in paths if isinstance(paths, list) else []:
         if isinstance(value, str) and value:

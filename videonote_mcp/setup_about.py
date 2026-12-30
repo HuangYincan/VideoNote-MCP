@@ -10,6 +10,7 @@ from packaging.version import Version
 
 from videonote_mcp import __version__
 from videonote_mcp.guidance import project_info
+from videonote_mcp.setup_i18n import tr
 
 PYPI_URL = "https://pypi.org/pypi/videonote/json"
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
@@ -50,9 +51,9 @@ def check_update(current: str = __version__) -> UpdateResult:
         published, installed = Version(latest), Version(current)
         return UpdateResult(str(published), (published > installed) - (published < installed))
     except (OSError, URLError, HTTPException):
-        raise UpdateCheckError("检查失败：无法连接 PyPI，请检查网络后重试，或打开发行说明。") from None
+        raise UpdateCheckError(tr("检查失败：无法连接 PyPI，请检查网络后重试，或打开发行说明。")) from None
     except (ValueError, KeyError, TypeError, RecursionError):
-        raise UpdateCheckError("检查失败：PyPI 返回的版本信息无效，请稍后重试，或打开发行说明。") from None
+        raise UpdateCheckError(tr("检查失败：PyPI 返回的版本信息无效，请稍后重试，或打开发行说明。")) from None
 
 
 def open_project_link(action: str) -> bool:

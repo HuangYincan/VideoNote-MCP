@@ -1087,7 +1087,8 @@ class TestSetupCookieMenu:
 
         cli._wizard(_MenuInq())
         names = captured[0]
-        assert names == ["Agent 管理", "平台登录", "语音转写", "视频理解", "笔记与导出", "任务管理", "关于与更新", "退出"]
+        assert names == ["Agent 管理", "平台登录", "语音转写", "视频理解", "笔记与导出", "任务管理",
+                         "语言 / Language", "关于与更新", "退出"]
         assert all("（" not in name and "）" not in name for name in names)
         assert not any("LLM 供应商" in name for name in names)
 

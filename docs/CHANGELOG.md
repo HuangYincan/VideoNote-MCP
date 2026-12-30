@@ -1191,3 +1191,13 @@ v0.1.1 → v0.1.2 的主要变更（详见下方各「维护」节点块；稳�
 - 修复 [#81](https://github.com/HuangYincan/VideoNote-MCP/issues/81)。通过 `uvx` 安装并使用 OpenAI SDK 3.x 时，`generate_note` 可能在请求前报 `Invalid timeout`。直连与代理现在都使用 SDK 配套的 HTTP 客户端和超时类型，保留原有的超时设置。
 - 在 CI 与发布流程中，使用独立安装的 Wheel 及其实际解析的依赖验证笔记模型连接。补充 YouTube 普通链接、短链、Shorts 和带列表链接的预检回归，验证只读取元信息并保留当前集数。
 - 修复 Windows 无交互控制台时设置首页布局测试初始化失败的问题。所有窗口尺寸继续参与检查。
+
+## 未发布
+
+- 在 `videonote setup` 首页选择「语言 / Language」即可切换简体中文和英文，下次打开时沿用。数字菜单输入 `9`，临时切换可用 `--lang en` 或 `--lang zh`。详见 [#86](https://github.com/HuangYincan/VideoNote-MCP/issues/86)。
+- 修复英文界面中部分取消和未保存提示消失、视频设置提示漏译及模型下载进度回到中文的问题。
+
+## v0.3.1（待发布）
+
+- [#87](https://github.com/HuangYincan/VideoNote-MCP/pull/87) 为设置向导加入英文界面。全屏、方向键和数字菜单均可切换语言，原有数字选项 1 到 8 保持不变。
+- 只有在界面中确认选择才会保存语言偏好。尚未选择时，可用 `VIDEONOTE_UI_LANG=en` 默认打开英文界面。切换语言不会更改笔记、转写内容或模型配置。

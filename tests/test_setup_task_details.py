@@ -6,6 +6,7 @@ from unittest import mock
 import pytest
 
 from videonote_mcp import cli
+from videonote_mcp.setup_i18n import setup_language
 from videonote_mcp.task_details import (
     read_task_details,
     task_display_title,
@@ -85,6 +86,27 @@ def test_browse_note_transcript_files_and_return_to_list(task, capsys):
     assert str(directory / "raw" / "video.mp4") in output
     assert "[已完成]" in inq.choices[0][0]["name"]  # Index still says PENDING.
     assert [choice["value"] for choice in inq.choices[-1]] == ["demo", "refresh", "back"]
+
+
+def test_english_task_view_preserves_artifacts_and_cleanup_scope(task, capsys):
+    record, directory, _ = task
+    note = directory / "gen" / "note.md"
+    note.write_text("# 取消 {0}\n\n> 来源链接：https://example.com/\n\n原文", encoding="utf-8")
+    original = note.read_bytes()
+    browse = ScriptedPrompts(["demo", "note", "back", "back", "back"])
+    clean = ScriptedPrompts(["demo", False, True])
+    with setup_language("en"):
+        cli._wizard_data_list(browse)
+        with mock.patch("app.utils.task_manifest.cleanup_task_files", return_value={"deleted": []}) as cleanup:
+            cli._wizard_data_cleanup_one(clean)
+    output = capsys.readouterr().out
+    assert "[Completed]" in browse.choices[0][0]["name"]
+    assert browse.choices[1][0]["name"] == "Read notes"
+    assert "取消 {0}" in output and "原文" in output
+    assert "Remove assets only" in clean.confirmations[0][0]
+    assert all(record["title"] in message and not default for message, default in clean.confirmations)
+    cleanup.assert_called_once_with(record["task_id"], include_note=False)
+    assert note.read_bytes() == original
 
 
 def test_cleanup_and_browse_use_same_readable_names(task, monkeypatch):

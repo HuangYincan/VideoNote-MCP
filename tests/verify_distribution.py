@@ -25,6 +25,7 @@ FORBIDDEN = {
 }
 PRIVATE = {
     "app_config.json",
+    "setup_ui.json",
     "downloader.json",
     "fernet.key",
     ".mcp.json",
@@ -69,6 +70,7 @@ def verify(dist: Path, tag: str | None = None) -> None:
     required.update(templates + path for path in provenance["files"])
     required.update({templates + "provenance.json", templates + "README.md"})
     required.add("app/db/builtin_providers.json")
+    required.add("videonote_mcp/setup_en.json")
     with zipfile.ZipFile(wheel) as archive, tarfile.open(source) as sdist:
         members = set()
         for member in sdist:
