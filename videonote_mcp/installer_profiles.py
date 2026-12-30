@@ -7,6 +7,7 @@ from pathlib import Path
 
 from videonote_mcp.json_config import strict_loads
 from videonote_mcp.mcp_clients import ConfigError, read_config
+from videonote_mcp.setup_i18n import tr
 from videonote_mcp.terminal_ui import field, message, select, with_cancel
 
 ASR_ENV = ("TRANSCRIBER_TYPE", "WHISPER_MODEL_SIZE", "VIDEONOTE_TRANSCRIBER_DEVICE",
@@ -23,12 +24,12 @@ def asr_values(existing, installation, env):
     def value(key, variable, default, record=None):
         stored = existing.get(key)
         if stored is not None and (key not in ("transcriber_type", "whisper_model_size") or stored):
-            return stored, "配置文件"
+            return stored, tr("配置文件")
         if env.get(variable):
-            return env[variable], "已有启动环境"
+            return env[variable], tr("已有启动环境")
         if record and installation.get(record):
-            return installation[record], "上次安装记录"
-        return default, "程序默认"
+            return installation[record], tr("上次安装记录")
+        return default, tr("程序默认")
 
     result = {
         "engine": value("transcriber_type", "TRANSCRIBER_TYPE", "fast-whisper", "engine"),
@@ -46,8 +47,8 @@ def device_label(engine, device):
     if engine == "mlx-whisper":
         return "Apple GPU / MLX"
     if engine in ("groq", "bcut", "kuaishou"):
-        return "在线服务（不使用本地计算设备）"
-    return str(device).upper() if device else "未指定（安装时检测）"
+        return tr("在线服务（不使用本地计算设备）")
+    return str(device).upper() if device else tr("未指定（安装时检测）")
 
 
 def safe_env(env: dict) -> dict:
@@ -61,9 +62,9 @@ def _read_object(path: Path, encoding="utf-8") -> dict:
     except FileNotFoundError:
         return {}
     except (OSError, ValueError) as exc:
-        raise ConfigError(f"无法读取现有设置，保留原文件：{path}") from exc
+        raise ConfigError(tr("无法读取现有设置，保留原文件：{0}", path)) from exc
     if not isinstance(profile, dict):
-        raise ConfigError(f"现有设置必须为对象：{path}")
+        raise ConfigError(tr("现有设置必须为对象：{0}", path))
     return profile
 
 
@@ -74,7 +75,7 @@ def read_settings(config: Path) -> dict:
     for name in ("transcriber_type", "whisper_model_size"):
         value = settings.get(name)
         if value is not None and not isinstance(value, str):
-            raise ConfigError(f"现有 {name} 必须为字符串；保留原文件：{config / 'transcriber.json'}")
+            raise ConfigError(tr("现有 {0} 必须为字符串；保留原文件：{1}", name, config / 'transcriber.json'))
     return settings
 
 
@@ -82,10 +83,10 @@ def read_profile(config: Path) -> tuple[dict, dict]:
     settings = read_settings(config)
     installation = _read_object(config / "installation.json", encoding="utf-8-sig")
     if not isinstance(installation.get("env", {}), dict):
-        raise ConfigError("现有 installation.json 的 env 必须为对象")
+        raise ConfigError(tr("现有 installation.json 的 env 必须为对象"))
     for name in ("engine", "size"):
         if installation.get(name) is not None and not isinstance(installation[name], str):
-            raise ConfigError(f"旧安装记录的 {name} 必须为字符串；保留 installation.json")
+            raise ConfigError(tr("旧安装记录的 {0} 必须为字符串；保留 installation.json", name))
     return settings, installation
 
 
@@ -107,16 +108,15 @@ class Profile:
 
 def _path(value, home, relative_to=None):
     if not isinstance(value, str) or not value.strip():
-        raise ConfigError("旧注册中的目录必须为非空字符串；请先核对原配置")
+        raise ConfigError(tr("旧注册中的目录必须为非空字符串；请先核对原配置"))
     if value.startswith("${"):
-        raise ConfigError("旧注册中的目录仍为占位符；请显式设置对应的 VIDEONOTE_*_DIR 后重试")
+        raise ConfigError(tr("旧注册中的目录仍为占位符；请显式设置对应的 VIDEONOTE_*_DIR 后重试"))
     path = Path(value)
     if value == "~" or value.startswith("~/") or value.startswith("~\\"):
         path = home / value[2:] if value != "~" else home
     if not path.is_absolute():
         if relative_to is None:
-            raise ConfigError("旧注册中的数据 / 配置 / 模型目录为相对路径，无法确认原工作目录；"
-                              "请显式设置对应的 VIDEONOTE_*_DIR 后重试")
+            raise ConfigError(tr("旧注册中的数据 / 配置 / 模型目录为相对路径，无法确认原工作目录；请显式设置对应的 VIDEONOTE_*_DIR 后重试"))
         path = relative_to / path
     return path.absolute()
 
@@ -152,7 +152,7 @@ def discover_profiles(root, data, config, selected, env, home) -> list[Profile]:
     if terminal.get("VIDEONOTE_MODEL_DIR"):
         terminal["VIDEONOTE_MODEL_DIR"] = str(_path(terminal["VIDEONOTE_MODEL_DIR"], home, Path.cwd()))
     current = Profile(data, config, settings, installation,
-                      {**safe_env(installation.get("env", {})), **terminal}, "当前目录 / 环境变量")
+                      {**safe_env(installation.get("env", {})), **terminal}, tr("当前目录 / 环境变量"))
     remembered_root = _source_root(_registration_root(installation, home)) if installation.get("command") else root
     cache = remembered_root / "models" if remembered_root else data / "models"
     if "VIDEONOTE_MODEL_DIR" in current.environment:
@@ -171,12 +171,12 @@ def discover_profiles(root, data, config, selected, env, home) -> list[Profile]:
             continue
         entries = [entry for entry in client.servers(document).values() if client.is_videonote(entry)]
         if len(entries) > 1:
-            raise ConfigError(f"{client.name} 已有多份 VideoNote 注册；请先手动核对")
+            raise ConfigError(tr("{0} 已有多份 VideoNote 注册；请先手动核对", client.name))
         for native in entries:
             entry = client.normalized_entry(native)
             old_env = entry.get("env", {})
             if not isinstance(old_env, dict):
-                raise ConfigError(f"{client.name} 的旧 VideoNote env 必须为对象")
+                raise ConfigError(tr("{0} 的旧 VideoNote env 必须为对象", client.name))
             old_root = _registration_root(entry, home)
             source_root = _source_root(old_root)
             relative_root = old_root if "--directory" in entry.get("args", []) else None
@@ -201,11 +201,11 @@ def discover_profiles(root, data, config, selected, env, home) -> list[Profile]:
             else:
                 cache = source_root / "models" if source_root else old_data / "models"
                 merged["VIDEONOTE_MODEL_DIR"] = str(cache.absolute())
-            candidates.append(Profile(old_data, old_config, stored, prior, merged, f"{client.name} 的现有 VideoNote 注册"))
+            candidates.append(Profile(old_data, old_config, stored, prior, merged, tr("{0} 的现有 VideoNote 注册", client.name)))
     if not explicit_paths:
-        legacy = [(packaged_data, packaged_data / "config", "已安装包的用户配置")]
+        legacy = [(packaged_data, packaged_data / "config", tr("已安装包的用户配置"))]
         if root:
-            legacy.append((data, root / "config", "旧源码 config 目录"))
+            legacy.append((data, root / "config", tr("旧源码 config 目录")))
         for old_data, old_config, label in legacy:
             if (old_config / "transcriber.json").is_file():
                 stored, prior = read_profile(old_config)
@@ -239,33 +239,33 @@ def pick_profile(root, data, config, selected, env, home, interactive) -> Profil
     if len(candidates) == 1:
         result = candidates[0]
         if result.detected and not interactive:
-            field("沿用配置", result.source)
-            field("配置目录", result.config)
+            field(tr("沿用配置"), result.source)
+            field(tr("配置目录"), result.config)
         return result
     if interactive:
         from videonote_mcp.terminal_ui import header
 
         header("安装向导", "2/3  配置来源")
-    message("检测到多套配置，请选择要沿用的一套。", "warning")
+    message(tr("检测到多套配置，请选择要沿用的一套。"), "warning")
     choices = []
     for index, item in enumerate(candidates):
         values = asr_values(item.settings, item.installation, item.environment)
         engine, size = values['engine'][0], values['size'][0]
         message(f"\n  {index + 1}. {item.source}", "section")
-        field("配置目录", item.config, indent="     ")
+        field(tr("配置目录"), item.config, indent="     ")
         if item.config != item.data / "config":
-            field("数据目录", item.data, indent="     ")
-        field("转写", f"{engine} · {size}" if engine in ("mlx-whisper", "fast-whisper") else engine, indent="     ")
-        field("设备", device_label(engine, values['device']), indent="     ")
-        extras = [label for key, label in (("enable_preprocess", "音频预处理"), ("diarization", "说话人分离")) if values[key][0]]
+            field(tr("数据目录"), item.data, indent="     ")
+        field(tr("转写"), f"{engine} · {size}" if engine in ("mlx-whisper", "fast-whisper") else engine, indent="     ")
+        field(tr("设备"), device_label(engine, values['device']), indent="     ")
+        extras = [label for key, label in (("enable_preprocess", tr("音频预处理")), ("diarization", tr("说话人分离"))) if values[key][0]]
         if extras:
-            field("已启用", " · ".join(extras), indent="     ")
+            field(tr("已启用"), " · ".join(extras), indent="     ")
         if item.environment.get("VIDEONOTE_MODEL_DIR"):
-            field("模型目录", item.environment["VIDEONOTE_MODEL_DIR"], indent="     ")
-        choices.append({"name": f"配置 {index+1} · {engine}", "value": index})
+            field(tr("模型目录"), item.environment["VIDEONOTE_MODEL_DIR"], indent="     ")
+        choices.append({"name": tr("配置 {0} · {1}", index+1, engine), "value": index})
     message("")
     if not interactive:
-        raise ConfigError("多套历史转写设置不一致；请先用 VIDEONOTE_CONFIG_DIR / VIDEONOTE_DATA_DIR 指定目录，"
-                          "并用 TRANSCRIBER_TYPE / WHISPER_MODEL_SIZE 指定冲突的环境默认值")
-    index = select("沿用哪套现有配置？", with_cancel(choices, "取消"), 0)
+        raise ConfigError(tr("多套历史转写设置不一致；请先用 VIDEONOTE_CONFIG_DIR / VIDEONOTE_DATA_DIR 指定目录，"
+                          "并用 TRANSCRIBER_TYPE / WHISPER_MODEL_SIZE 指定冲突的环境默认值"))
+    index = select("沿用哪套现有配置？", with_cancel(choices, tr("取消")), 0)
     return candidates[index]

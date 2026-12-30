@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import zipfile
+from contextlib import closing
 from pathlib import Path
 
 from mcp import ClientSession, StdioServerParameters
@@ -49,7 +50,8 @@ async def smoke_artifacts(session: ClientSession, data: Path):
     transcript = {"language": "zh", "full_text": "离线共享转写",
                   "segments": [{"start": 0, "end": 1, "text": "离线共享转写"}]}
     (task_dir / "result.json").write_text(json.dumps({"transcript": transcript}), encoding="utf-8")
-    with sqlite3.connect(data / "video_note.db") as db:
+    # A transaction context commits the fixture but leaves the file open on Windows.
+    with closing(sqlite3.connect(data / "video_note.db")) as db, db:
         db.execute("INSERT INTO video_tasks (video_id, platform, task_id, title, status, note_dir) VALUES (?, ?, ?, ?, ?, ?)",
                    (task_id, "local", task_id, "旧任务名", "SUCCESS", str(task_dir)))
     renamed = payload(await session.call_tool("task", {
@@ -226,6 +228,22 @@ def main():
                      "VIDEONOTE_CONFIG_DIR": str(root / "client-data" / "config")},
                 check=True,
             )
+        # Exercise the catalog outside the checkout, using an isolated settings directory.
+        env = {"PATH": os.environ.get("PATH", ""), "PYTHONPATH": str(package_root),
+               "PYTHONIOENCODING": "utf-8", "VIDEONOTE_DATA_DIR": str(root / "setup")}
+        if os.name == "nt":
+            env["SYSTEMROOT"] = os.environ["SYSTEMROOT"]  # Required by asyncio on Windows.
+
+        def setup(answers, *args):
+            return subprocess.run(
+                [sys.executable, "-m", "videonote_mcp", "setup", "--plain", *args],
+                cwd=root, env=env, input=answers, stdout=subprocess.PIPE, encoding="utf-8", check=True, timeout=60,
+            ).stdout
+
+        switched = setup("9\n2\n8\n", "--lang", "zh")
+        assert "9. 语言 / Language" in switched and "1. Agents" in switched and "Exited setup" in switched
+        assert "1. Agents" in setup("8\n")  # A fresh process uses the saved language.
+        assert "1. Agent 管理" in setup("8\n", "--lang", "zh")
         asyncio.run(smoke(package_root, root / "data"))
 
 

@@ -11,6 +11,7 @@ probe_models 一次请求同时验证 api_key + base_url 并拿到模型列表
 from typing import Optional
 
 from app.utils.openai_client import build_openai_client
+from videonote_mcp.setup_i18n import tr
 
 
 def _normalize_key(api_key: Optional[str]) -> str:
@@ -32,7 +33,7 @@ def probe_models(
         client = build_openai_client(
             api_key=_normalize_key(api_key),
             base_url=base_url,
-            key_label=f"{name} 的 API Key" if name else "API Key",
+            key_label=tr("{0} 的 API Key", name) if name else "API Key",
             timeout=timeout,
         )
         models = [m.id for m in client.models.list().data]
@@ -57,7 +58,7 @@ def probe_chat(
         client = build_openai_client(
             api_key=_normalize_key(api_key),
             base_url=base_url,
-            key_label="模型供应商的 API Key",
+            key_label=tr("模型供应商的 API Key"),
             timeout=timeout,
         )
         client.chat.completions.create(
