@@ -75,7 +75,7 @@ def test_overview_layout_and_resize(terminal, width, height, cols):
     assert render(screen, width, height) == lines
 
 
-def test_setup_has_six_cards_and_two_clickable_actions(terminal, monkeypatch, tmp_path):
+def test_setup_has_six_cards_and_three_clickable_actions(terminal, monkeypatch, tmp_path):
     config = tmp_path / "config"
     config.mkdir()
     path = config / "downloader.json"
@@ -97,8 +97,8 @@ def test_setup_has_six_cards_and_two_clickable_actions(terminal, monkeypatch, tm
         )
         assert "secret" not in "".join(rows)
         assert screen.primary == 6
-        assert [item["value"] for item in screen.choices[6:]] == ["about", "exit"]
-        assert "关于与更新" in rows[-4] and "退出" in rows[-4]
+        assert [item["value"] for item in screen.choices[6:]] == ["language", "about", "exit"]
+        assert all(label in rows[-4] for label in ("语言 / Language", "关于与更新", "退出"))
         for index, choice in enumerate(screen.choices):
             screen.index = index
             targets = [
@@ -136,6 +136,7 @@ def test_english_home_and_speech_actions_fit_narrow_terminals(terminal, monkeypa
             assert "Esc" in rows[-1] and "…" not in rows[-1]
             if screen.home:
                 assert "Overview" in rows[1] and "Exit" in rows[-4]
+                assert "语言 / Language" in rows[-4] and "About" in rows[-4] and "…" not in rows[-4]
                 assert "Notes/Export" in "".join(rows[5:-4])
             else:
                 assert "Prep audio" in rows[-4] and "Speakers" in rows[-4]
@@ -409,6 +410,48 @@ def drive_screens(monkeypatch, pipe, keys):
     return visited
 
 
+def test_switch_dashboard_language_in_place_and_cancel(terminal, monkeypatch, capsys):
+    pipe, output = terminal
+    monkeypatch.setattr("videonote_mcp.mcp_clients.clients", lambda *_: [])
+    visited = drive_screens(
+        monkeypatch, pipe, ["\x1b[F" + ENTER, RIGHT + ENTER, ENTER, ESC, "\x03"]
+    )
+    cli._setup_cli(["--lang", "zh"])
+    assert "设置概览" in visited[0][2] and "语言 / Language" in visited[0][2]
+    assert "简体中文" in visited[1][2] and "English" in visited[1][2]
+    assert visited[1][1] == 0 and visited[3][1] == 1
+    for _, _, page in (visited[2], visited[4]):
+        assert "Overview" in page and "Notes/Export" in page and "Not configured" in page
+        assert "语言 / Language" in page and "语音转写" not in page
+    assert "Exited setup" in capsys.readouterr().out
+    assert output.transitions == ["enter", "leave"]
+    assert tr("返回") == "返回"
+
+
+def test_arrow_menu_language_picker_uses_the_current_choice(terminal):
+    pipe, _ = terminal
+    inq = terminal_ui.prompts()
+    with setup_language("zh"):
+        pipe.send_text(DOWN + ENTER)
+        cli._wizard_language(inq)
+        assert tr("返回") == "Back"
+        pipe.send_text(UP + ENTER)
+        cli._wizard_language(inq)
+        assert tr("返回") == "返回"
+
+
+def test_english_cleanup_cancel_survives_redraw(terminal, monkeypatch):
+    pipe, _ = terminal
+    cleanup = Mock()
+    monkeypatch.setattr(cli, "_list_running_tasks", lambda: [])
+    monkeypatch.setattr("app.utils.task_manifest.cleanup_all_files", cleanup)
+    visited = drive_screens(monkeypatch, pipe, ["\x1b[F" + ENTER, ENTER, ENTER, ENTER, "\x03"])
+    with setup_language("en"), terminal_ui.interactive_ui() as view:
+        cli._wizard_data(view)
+    assert "Cleanup of all tasks canceled" in visited[-1][2]
+    cleanup.assert_not_called()
+
+
 def dismiss_checks(monkeypatch, pipe, keys):
     """Observe a complete result render before sending the requested dismissal key."""
     from prompt_toolkit.application import get_app
@@ -546,8 +589,8 @@ def test_video_test_progress_and_result_keep_focus(
     assert output.transitions == ["enter", "leave"]
 
 
-@pytest.mark.parametrize("cancel", [False, True])
-def test_qr_login_finishes_or_cancels_before_saving(terminal, monkeypatch, cancel):
+@pytest.mark.parametrize("language,cancel", [("zh", False), ("zh", True), ("en", True)])
+def test_qr_login_finishes_or_cancels_before_saving(terminal, monkeypatch, language, cancel):
     from app.downloaders.xiaohongshu_auth import QR_SUCCESS
 
     pipe, output = terminal
@@ -574,13 +617,13 @@ def test_qr_login_finishes_or_cancels_before_saving(terminal, monkeypatch, cance
         return {"code_status": QR_SUCCESS}
 
     session.poll_qr.side_effect = poll
-    with terminal_ui.interactive_ui() as view:
+    with setup_language(language), terminal_ui.interactive_ui() as view:
         cli._wizard_cookie_platform(view, "xiaohongshu")
         assert view.activity is None
     session.close.assert_called_once()
     if cancel:
         session.persist.assert_not_called()
-        assert "已取消扫码登录" in visited[1][2]
+        assert ("已取消扫码登录" if language == "zh" else "QR sign-in canceled") in visited[1][2]
     else:
         session.persist.assert_called_once()
         assert "已保存小红书登录态" in visited[1][2]
@@ -1353,8 +1396,9 @@ def test_form_and_picker_cancel_buttons_never_submit_edits(terminal, monkeypatch
             assert isinstance(app.exit.call_args.kwargs["exception"], KeyboardInterrupt)
 
 
+@pytest.mark.parametrize("language", ["zh", "en"])
 def test_custom_login_cancel_and_empty_form_do_not_save(
-    terminal, tmp_path, monkeypatch
+    terminal, tmp_path, monkeypatch, language
 ):
     pipe, _ = terminal
     visited = drive_screens(
@@ -1368,10 +1412,10 @@ def test_custom_login_cancel_and_empty_form_do_not_save(
             "\x03",
         ],
     )
-    with terminal_ui.interactive_ui() as view:
+    with setup_language(language), terminal_ui.interactive_ui() as view:
         cli._wizard_cookies(view)
-    assert "登录信息" in visited[1][0]
-    assert "未保存，请填写平台名称和 Cookie" in visited[4][2]
+    assert ("登录信息" if language == "zh" else "Sign-in details") in visited[1][0]
+    assert ("未保存，请填写平台名称和 Cookie" if language == "zh" else "Enter both the platform name") in visited[4][2]
     assert not (tmp_path / "config" / "downloader.json").exists()
 
 

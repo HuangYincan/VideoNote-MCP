@@ -190,7 +190,7 @@ class Dashboard:
         self.feedback = ""
         self.facts.clear()
 
-    def add(self, line):
+    def add(self, line, *, feedback=False):
         for item in str(line).splitlines():
             text = clean(item).strip()
             if text:
@@ -198,7 +198,8 @@ class Dashboard:
                     self.activity.detail = text
                 else:
                     self.notes += (text,)
-                if text.startswith(("✓", "⚠", "✗", tr("已取消"), tr("未保存"))):
+                # Callers mark icon-free outcomes such as cancellation in any language.
+                if feedback or text.startswith(("✓", "⚠", "✗")):
                     self.feedback = text
 
     def _prompt(self, kind, **kwargs):
@@ -425,7 +426,7 @@ class Screen:
                 "ok"
                 if note.startswith("✓")
                 else "warn"
-                if note.startswith(("⚠", "✗", tr("未保存"), tr("操作失败")))
+                if note.startswith(("⚠", "✗"))
                 else "hint"
             )
             notes.extend([[("class:" + role, s)] for s in wrap(note, pane)])
@@ -446,6 +447,8 @@ class Screen:
         # Compact the separator first, keeping the on/off state visible at 66 columns.
         if sum(map(get_cwidth, labels)) + 2 * count > room:
             labels = [label.replace(" · ", " ") for label in labels]
+        if sum(map(get_cwidth, labels)) > room:
+            labels = [tool.get("compact", label) for tool, label in zip(tools, labels)]
         widths = list(map(get_cwidth, labels))
         row = right[height - ACTION_ROWS]
         if count == 1:

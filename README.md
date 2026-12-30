@@ -41,7 +41,9 @@ uvx videonote@latest install
 
 按提示选择常用的 Agent 和转写方案，安装后重启 Agent 或重连 MCP，即可提供链接、本地音视频文件路径或已有字幕 / 文字稿，让对话助手整理笔记。默认流程无需 LLM API Key。
 
-运行 `videonote setup` 打开设置，默认显示中文。使用 `videonote setup --lang en` 切换本次界面，或设置环境变量 `VIDEONOTE_UI_LANG=en` 让向导默认显示英文。`--lang zh` 可临时切回中文。
+运行 `videonote setup`，在首页底栏选择 **语言 / Language**，再选 **简体中文** 或 **English**。界面立即切换，下次打开时沿用。使用数字菜单时，输入 `9` 进入语言设置。
+
+只想临时切换，可运行 `videonote setup --lang en` 或 `videonote setup --lang zh`。尚未保存偏好时，向导默认显示中文，可用 `VIDEONOTE_UI_LANG=en` 指定英文。界面语言不影响笔记或转写。
 
 主区卡片显示当前配置，底部一排按钮提供测试、刷新、返回等操作。用方向键移动，按 Enter 确认，Esc 返回，首页按 Esc 退出。也可以直接点击卡片或按钮。
 

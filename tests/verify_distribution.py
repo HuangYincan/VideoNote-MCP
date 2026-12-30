@@ -25,6 +25,7 @@ FORBIDDEN = {
 }
 PRIVATE = {
     "app_config.json",
+    "setup_ui.json",
     "downloader.json",
     "fernet.key",
     ".mcp.json",

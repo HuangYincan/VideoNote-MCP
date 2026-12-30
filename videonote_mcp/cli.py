@@ -25,7 +25,15 @@ from videonote_mcp.config import (
     setup_environment,
     update_app_config,
 )
-from videonote_mcp.setup_i18n import default_language, display_label, setup_language, tr
+from videonote_mcp.setup_i18n import (
+    LANGUAGES,
+    current_language,
+    default_language,
+    display_label,
+    save_language,
+    setup_language,
+    tr,
+)
 from videonote_mcp.task_artifacts import (
     read_task_status,
     read_transcript,
@@ -118,6 +126,8 @@ def _tqdm_bar():
 
     view = active_dashboard()
     activity = view.activity if view else None
+    # Hugging Face's nested thread pool doesn't inherit the setup ContextVar.
+    transferred, written, files = tr("已传输"), tr("已写入"), tr("文件")
 
     class _Bar(tqdm):
         def __init__(self, *a, **k):
@@ -134,9 +144,9 @@ def _tqdm_bar():
             if self.unit == "B":
                 current = f"{self.n / 1e6:.1f} MB"
                 total = f"{self.total / 1e6:.1f} MB" if self.total else ""
-                name = tr("已传输") if self.desc.startswith("Downloading") else tr("已写入")
+                name = transferred if self.desc.startswith("Downloading") else written
             else:
-                current, total, name = str(self.n), str(self.total or ""), tr("文件")
+                current, total, name = str(self.n), str(self.total or ""), files
             detail = f"{name}  {current}"
             if total:
                 detail += f" / {total}  ·  {min(100, self.n / self.total * 100):.0f}%"
@@ -295,11 +305,11 @@ def _show_header(section: str = "") -> None:
 
 def _setup_cli(argv=None) -> None:
     parser = argparse.ArgumentParser(prog="videonote setup", add_help=False)
-    language = parser.add_argument("--lang", choices=("zh", "en"), default=default_language())
+    language = parser.add_argument("--lang", choices=tuple(LANGUAGES))
     # Resolve the language before argparse handles --help (in either argument order).
     options, _ = parser.parse_known_args(argv or [])
-    with setup_language(options.lang):
-        language.help = tr("设置界面语言（默认 zh）")
+    with setup_language(options.lang or default_language()):
+        language.help = tr("仅本次使用指定语言。要保存偏好，请在首页选择「语言 / Language」。")
         parser.description = tr("按项目修改 VideoNote 设置")
         parser.add_argument("-h", "--help", action="help", help=tr("显示帮助并退出"))
         parser.add_argument("--plain", action="store_true", help=tr("用数字选择菜单，适合不支持方向键的终端"))
@@ -379,10 +389,38 @@ def _setup_summary():
     }
 
 
-def _wizard(inq) -> None:
+_LANGUAGE_LABEL = "语言 / Language"
+
+
+def _wizard_language(inq) -> None:
+    """Always show each language in its own script, even if the current UI is unfamiliar."""
+    choices = [menu_item(name, code) for code, name in LANGUAGES.items()]
+    choices.append(menu_action(tr("返回"), "back"))
+    error = ""
+    while True:
+        _show_header(_LANGUAGE_LABEL)
+        if error:
+            ui_print(error, file=sys.stdout)
+        try:
+            selected = inq.select(
+                message=tr("选择界面语言，立即生效并记住选择。"),
+                choices=choices, default=current_language(), keybindings=_KB,
+            ).execute()
+        except KeyboardInterrupt:
+            return
+        if selected == "back":
+            return
+        try:
+            save_language(selected)
+            return
+        except OSError:
+            error = tr("⚠ 无法保存语言偏好，请检查配置目录的写入权限。")
+
+
+def _setup_sections():
     from videonote_mcp.client_management import wizard as manage_clients
 
-    sections = {
+    return {
         "agents": (tr("Agent 管理"), lambda ui: manage_clients(Path(os.environ["VIDEONOTE_CONFIG_DIR"]), ui),
                    tr("选择常用的 Agent，接入或管理 VideoNote。")),
         "cookies": (tr("平台登录"), _wizard_cookies, tr("遇到需要登录才能看的视频，在这里登录。")),
@@ -390,17 +428,29 @@ def _wizard(inq) -> None:
         "video": (tr("视频理解"), _video_menu, tr("想看懂屏幕操作或板书？在这里设置画面分析。")),
         "notes": (tr("笔记与导出"), _notes_menu, tr("选择谁来写笔记、写成什么样、保存在哪里。")),
         "data": (tr("任务管理"), _wizard_data, tr("查看任务进度、找回笔记或清理临时文件。")),
+        "language": (_LANGUAGE_LABEL, _wizard_language, tr("当前界面语言：{0}", LANGUAGES[current_language()])),
         "about": (tr("关于与更新"), _wizard_about, tr("查看版本、检查更新或打开使用手册。")),
         "exit": (tr("退出"), None, tr("已保存的设置会保留，随时可重新打开。")),
     }
-    choices = [
-        (menu_action if key in ("about", "exit") else menu_item)(label, key, hint=hint)
-        for key, (label, _, hint) in sections.items()
-    ]
+
+
+def _wizard(inq) -> None:
     view = active_dashboard()
     current = "agents"
     while True:
         _show_header()
+        # Rebuild translated labels, hints and the navigation rail after a language change.
+        sections = _setup_sections()
+        if isinstance(inq, PlainPrompts):
+            # Preserve all existing numbers, including 7 (About) and 8 (Exit).
+            sections["language"] = sections.pop("language")
+        choices = []
+        for key, (label, _, hint) in sections.items():
+            factory = menu_action if key in ("language", "about", "exit") else menu_item
+            item = factory(label, key, hint=hint)
+            if view and key == "about":
+                item["compact"] = tr("关于")
+            choices.append(item)
         if view:
             view.nav = tuple(choices)
             view.summary = _setup_summary()
@@ -535,7 +585,7 @@ def _wizard_cookies(inq) -> None:
                             mgr.set(platform, cookie)
                             ui_print(tr("✓ 已保存平台登录信息"), file=sys.stdout)
                         else:
-                            ui_print(tr("未保存，请填写平台名称和 Cookie。"), file=sys.stdout)
+                            ui_print("⚠", tr("未保存，请填写平台名称和 Cookie。"), file=sys.stdout)
                     else:
                         platform = inq.text(message=tr("平台名称"), keybindings=_KB).execute().strip()
                         if platform:
@@ -1016,12 +1066,12 @@ def _wemm_acceleration(runner):
     if probe.gpu:
         ui_print(tr("{0}✓ GPU 计算测试通过：{1}{2}", _GREEN, probe.gpu, _RESET), file=sys.stdout)
     else:
-        ui_print(tr("{0}{1}，自动模式将使用 CPU。{2}", _YELLOW, probe.reason, _RESET), file=sys.stdout)
-        ui_print(wemm_device.platform_hint(), file=sys.stdout)
+        ui_print(tr("{0}{1}，自动模式将使用 CPU。{2}", _YELLOW, tr(probe.reason), _RESET), file=sys.stdout)
+        ui_print(tr(wemm_device.platform_hint()), file=sys.stdout)
     try:
         override = wemm_device.override_layers()
     except ValueError as exc:
-        ui_print(tr("{0}{1}。仍可下载和校验权重。{2}", _YELLOW, exc, _RESET), file=sys.stdout)
+        ui_print(tr("{0}{1}。仍可下载和校验权重。{2}", _YELLOW, tr(str(exc)), _RESET), file=sys.stdout)
     else:
         if override is not None:
             target = "CPU" if override == 0 else tr("GPU（请求层数 {0}）", override)
@@ -1085,7 +1135,7 @@ def _wizard_native(inq, cfg, select):
         _wemm_acceleration(runner)
     else:
         ui_print(tr("{0}未找到 wemm-native。可下载和校验权重，暂不能在本机运行 WeMM。{1}", _YELLOW, _RESET), file=sys.stdout)
-        ui_print(wemm_device.platform_hint(), file=sys.stdout)
+        ui_print(tr(wemm_device.platform_hint()), file=sys.stdout)
     size = select(tr("模型权重"), _wemm_choices(), cfg.get("video_native_model", "2B"))
     previous = cfg.get("video_native_dir", "") if cfg.get("video_native_model") == size else ""
     if active_dashboard():
@@ -1100,7 +1150,7 @@ def _wizard_native(inq, cfg, select):
             raise ValueError(tr("指定目录中的权重不完整或与固定版本不匹配，原文件未改动"))
         if not inq.confirm(message=tr("从腾讯 Hugging Face 仓库下载或修复 {0}（全量约 {1:.2f} GB）？", size, models.total_size(size)/1e9),
                            default=False, keybindings=_KB).execute():
-            ui_print(tr("已取消下载。"), file=sys.stdout)
+            ui_print(tr("已取消下载。"), file=sys.stdout, feedback=True)
             return None
         run_with_status(tr("正在下载并校验 WeMM-Video-{0}…", size),
                         lambda: models.download(size, tqdm_class=_tqdm_bar()) if active_dashboard()
@@ -1124,6 +1174,12 @@ def _wizard_native(inq, cfg, select):
     return VideoSettings("native", "gguf", model=size, weights_dir=folder, device=device)
 
 
+def _video_error(exc: Exception) -> str:
+    """Translate known validation errors and preserve redacted service diagnostics."""
+    reason = sanitize_error_text(exc)
+    return tr(reason) if isinstance(exc, ValueError) else reason
+
+
 def _video_status(cfg):
     """Show effective CLI settings without exposing service addresses or credentials."""
     from videonote_mcp.video_config import media_mode, video_settings
@@ -1132,7 +1188,7 @@ def _video_status(cfg):
         mode = media_mode(cfg)
         settings = video_settings(cfg)
     except ValueError as exc:
-        return tr("配置无效，{0}", exc)
+        return tr("配置无效，{0}", _video_error(exc))
     strategy = {"auto": tr("自动判断"), "speed": tr("速度优先"), "quality": tr("质量优先")}[mode]
     engine = {"grid": tr("仅用当前助手"), "native": "WeMM-Video", "local": tr("本机 HTTP"),
               "remote": tr("通用 API"), "gemini": "Gemini"}[settings.deployment]
@@ -1155,7 +1211,7 @@ def _wizard_video(inq) -> None:
             raise
         ui_print(tr("已取消，视频配置未更改。"), file=sys.stdout)
     except (ValueError, RuntimeError, OSError) as exc:
-        ui_print(tr("{0}✗ 视频配置未保存，{1}{2}", _RED, sanitize_error_text(exc), _RESET), file=sys.stdout)
+        ui_print(tr("{0}✗ 视频配置未保存，{1}{2}", _RED, _video_error(exc), _RESET), file=sys.stdout)
     else:
         if not saved:
             ui_print(tr("视频配置未更改，保留原有素材策略和引擎。"), file=sys.stdout)
@@ -1195,7 +1251,7 @@ def _test_video_connection(settings, label, *, standalone=False):
         except TaskCancelledError:
             return CheckResult(tr("已取消测试"), tr("辅助模型设置未更改。"))
         except (ValueError, RuntimeError, OSError) as exc:
-            reason = sanitize_error_text(exc)
+            reason = _video_error(exc)
             if settings.api_key:
                 reason = reason.replace(settings.api_key, "<redacted>")
             return CheckResult(tr("✗ 测试失败"), reason)
@@ -1421,7 +1477,7 @@ def _video_menu(inq):
                 try:
                     settings = video_settings(cfg)
                 except ValueError as exc:
-                    failure = CheckResult(tr("✗ 配置待检查"), sanitize_error_text(exc))
+                    failure = CheckResult(tr("✗ 配置待检查"), _video_error(exc))
                     notice = run_check(tr("测试辅助模型"), tr("正在检查模型设置…"), lambda: failure)
                     continue
                 if settings.deployment in ("remote","gemini") and not inq.confirm(
@@ -1434,7 +1490,7 @@ def _video_menu(inq):
         except KeyboardInterrupt:
             notice = tr("已取消，设置未更改。")
         except (ValueError, RuntimeError, OSError) as exc:
-            notice = tr("操作失败 · {0}", sanitize_error_text(exc))
+            notice = "✗ " + tr("操作失败 · {0}", _video_error(exc))
 
 
 _NOTE_STYLES = {
@@ -1526,7 +1582,7 @@ def _notes_menu(inq):
         except KeyboardInterrupt:
             notice = tr("已取消，设置未更改。")
         except (ValueError, RuntimeError, OSError) as exc:
-            notice = tr("未保存 · {0}", exc)
+            notice = "⚠ " + tr("未保存 · {0}", exc)
 
 
 def _wizard_data(inq) -> None:
@@ -1854,13 +1910,13 @@ def _wizard_data_cleanup_one(inq) -> None:
     state = _task_state(selected, get_note_dir())
     if state not in _TERMINAL_STATUSES:
         if not confirm(tr("「{0}」{1}，可能仍在运行。继续清理？", title, status_label(state)), tr("继续清理")):
-            ui_print(tr("{0}已取消清理，任务可能仍在运行。{1}", _YELLOW, _RESET), file=sys.stdout)
+            ui_print(tr("{0}已取消清理，任务可能仍在运行。{1}", _YELLOW, _RESET), file=sys.stdout, feedback=True)
             _press_any_key()
             return
     include_note = confirm(tr("同时删除「{0}」的笔记和任务记录？", title), tr("删除整条任务"), tr("仅清理素材"))
     scope = tr("删除任务目录、笔记和记录") if include_note else tr("仅清理临时素材，保留笔记和记录")
     if not confirm(tr("确认清理「{0}」？{1}。", title, scope), tr("确认删除") if include_note else tr("确认清理")):
-        ui_print(tr("{0}已取消清理{1}", _YELLOW, _RESET), file=sys.stdout)
+        ui_print(tr("{0}已取消清理{1}", _YELLOW, _RESET), file=sys.stdout, feedback=True)
         return
     r = cleanup_task_files(tid, include_note=include_note)
     if r.get("errors") or r.get("manifest_error") or r.get("index_error"):
@@ -1917,7 +1973,7 @@ def _wizard_data_cleanup_all(inq) -> None:
             default=False,
             keybindings=_KB,
         ).execute():
-            ui_print(tr("{0}已取消全局清理（任务仍在运行）{1}", _YELLOW, _RESET), file=sys.stdout)
+            ui_print(tr("{0}已取消全局清理（任务仍在运行）{1}", _YELLOW, _RESET), file=sys.stdout, feedback=True)
             _press_any_key()
             return
     include_config = inq.confirm(message=tr("连 config/（LLM key / cookie）一起清？"), default=False, keybindings=_KB).execute()
@@ -1945,11 +2001,11 @@ def _wizard_data_cleanup_all(inq) -> None:
             default=False,
             keybindings=_KB,
         ).execute():
-            ui_print(tr("{0}已取消全局清理（模型下载未完成）{1}", _YELLOW, _RESET), file=sys.stdout)
+            ui_print(tr("{0}已取消全局清理（模型下载未完成）{1}", _YELLOW, _RESET), file=sys.stdout, feedback=True)
             _press_any_key()
             return
     if not inq.confirm(message=tr("确认全局清理？此操作不可撤销"), default=False, keybindings=_KB).execute():
-        ui_print(tr("{0}已取消全局清理{1}", _YELLOW, _RESET), file=sys.stdout)
+        ui_print(tr("{0}已取消全局清理{1}", _YELLOW, _RESET), file=sys.stdout, feedback=True)
         return
     cleanup_all_files(include_config=include_config, include_models=include_models)
     ui_print(tr("{0}✓ 全局清理完成{1}", _GREEN, _RESET), file=sys.stdout)
@@ -2466,11 +2522,11 @@ def _scan_login(platform):
         run_with_status(tr("正在获取{0}登录二维码…", _cookie_platform_name(platform)),
                         lambda: _login_cli([platform], exit_on_fail=False), cancel_event=cancel)
     except KeyboardInterrupt:
-        view.add(tr("已取消扫码登录。"))
+        cancel.set()
     except Exception as exc:
         view.add(tr("⚠ 扫码登录失败，{0}", sanitize_error_text(exc)))
     if cancel.is_set():
-        view.add(tr("已取消扫码登录。"))
+        view.add(tr("已取消扫码登录。"), feedback=True)
     elif not view.feedback:
         view.add(tr("⚠ 本次登录未完成，请重新扫码或手动输入登录信息。"))
 
@@ -2487,6 +2543,9 @@ def _login_message(text, *, file, kind=""):
     elif file is sys.stderr or kind == "warning":
         text = "⚠ " + text
     elif kind == "hint":
+        return
+    elif kind == "canceled":
+        view.add(text, feedback=True)
         return
     view.add(text)
 
@@ -2571,7 +2630,7 @@ def _login_xiaoyuzhou_token(exit_on_fail: bool = True) -> None:
     else:
         access = inq.secret(message=tr("x-jike-access-token（留空取消）"), keybindings=_KB).execute()
     if not access:
-        ui_print(tr("已取消"), file=sys.stdout)
+        ui_print(tr("已取消"), file=sys.stdout, feedback=True)
         return
     if not view:
         refresh = inq.secret(message=tr("x-jike-refresh-token（可选，推荐）"), keybindings=_KB).execute() or ""
@@ -2685,7 +2744,7 @@ def _scan_xiaoyuzhou(session, exit_on_fail):
                 last_status = "SCANNED"
         _login_message(tr("{0}二维码已过期，请重新运行 `videonote login xiaoyuzhou`{1}", _YELLOW, _RESET), file=sys.stdout, kind="expired")
     except KeyboardInterrupt:
-        _login_message(tr("已取消扫码登录。"), file=sys.stdout)
+        _login_message(tr("已取消扫码登录。"), file=sys.stdout, kind="canceled")
 
 
 def _login_xiaoyuzhou(args, exit_on_fail: bool = True) -> None:
@@ -2724,7 +2783,7 @@ def _login_xiaohongshu_cookie(exit_on_fail: bool = True) -> None:
     inq = active_dashboard() or inq
     cookie = inq.secret(message=tr("小红书 Cookie"), keybindings=_KB).execute()
     if not cookie or not cookie.strip():
-        ui_print(tr("已取消"), file=sys.stdout)
+        ui_print(tr("已取消"), file=sys.stdout, feedback=True)
         return
     from app.downloaders.xiaohongshu_auth import (
         parse_cookie_string,
@@ -2848,7 +2907,7 @@ def _login_xiaohongshu_qr(exit_on_fail: bool = True) -> None:
                 return
         _login_message(tr("{0}二维码已过期，请重新运行 `videonote login xiaohongshu`{1}", _YELLOW, _RESET), file=sys.stdout, kind="expired")
     except KeyboardInterrupt:
-        _login_message(tr("已取消扫码登录。"), file=sys.stdout)
+        _login_message(tr("已取消扫码登录。"), file=sys.stdout, kind="canceled")
     finally:
         _close_login_session(session)
 
@@ -2881,7 +2940,7 @@ def _login_douyin_cookie(exit_on_fail: bool = True) -> None:
     inq = active_dashboard() or inq
     cookie = inq.secret(message=tr("抖音 Cookie"), keybindings=_KB).execute()
     if not cookie or not cookie.strip():
-        ui_print(tr("已取消"), file=sys.stdout)
+        ui_print(tr("已取消"), file=sys.stdout, feedback=True)
         return
     from app.downloaders.douyin_auth import (
         has_sessionid,
@@ -3065,7 +3124,7 @@ def _login_douyin_qr(exit_on_fail: bool = True) -> None:
         else:
             _login_message(tr("{0}等待扫码超时，请重新运行 `videonote login douyin`{1}", _YELLOW, _RESET), file=sys.stdout, kind="warning")
     except KeyboardInterrupt:
-        _login_message(tr("已取消扫码登录。"), file=sys.stdout)
+        _login_message(tr("已取消扫码登录。"), file=sys.stdout, kind="canceled")
     finally:
         _close_login_session(session)
 
@@ -3220,7 +3279,7 @@ def _login_cli(argv, exit_on_fail: bool = True) -> None:
                 _login_pause()
                 return
     except KeyboardInterrupt:
-        _login_message(tr("已取消扫码登录。"), file=sys.stdout)
+        _login_message(tr("已取消扫码登录。"), file=sys.stdout, kind="canceled")
 
 
 def _format_list_display(cfg) -> str:

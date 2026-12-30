@@ -41,6 +41,10 @@ uvx videonote@latest install
 
 Choose your agent and transcription setup, then restart the agent or reconnect MCP. Provide a link, a local audio/video file path, or existing subtitles / transcripts for the conversation assistant to organize into notes. The default workflow needs no LLM API key.
 
+Run `videonote setup` and choose **语言 / Language → English** at the bottom of the home screen. The interface switches immediately and remembers your choice. In the numbered menu (`videonote setup --plain`), enter `9`, then `2` for English or `1` for Simplified Chinese.
+
+For one session, use `videonote setup --lang en` or `videonote setup --lang zh`. Until you save a preference, setup defaults to Chinese unless you set `VIDEONOTE_UI_LANG=en`. The interface language does not affect notes or transcripts.
+
 [Full installation guide (Chinese)](docs/04-使用手册.md#安装) · [Configuration and platform login (Chinese)](docs/04-使用手册.md#配置装完必做)
 
 ## Input Data
@@ -60,7 +64,7 @@ Xiaohongshu, Douyin, Kuaishou, TikTok and YouTube can use timestamped descriptio
 
 For Xiaohongshu and Douyin, you can paste the app's share text with a single link. Keep the original Xiaohongshu short URL. If Douyin's metadata endpoint is unavailable, VideoNote can read the public post in a temporary Chrome, Edge or Chromium session. Login requirements and expired links can still prevent access.
 
-Run `videonote setup --lang en` to open settings in English. Set `VIDEONOTE_UI_LANG=en` for future sessions. The default is Chinese and `--lang zh` overrides the environment. This changes the setup interface only. Your notes, transcripts and saved settings keep their original values.
+## Settings
 
 Cards show current settings. Buttons along the bottom let you test a model, refresh a list, or go back. Click a card or button, or use the arrow keys to move and Enter to confirm. Esc goes back or exits from the home screen.
 

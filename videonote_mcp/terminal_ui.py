@@ -56,11 +56,11 @@ def interactive_ui(enabled=True):
             view.output.close()
 
 
-def ui_print(*args, **kwargs):
-    """Make console feedback available on the next full-screen prompt."""
+def ui_print(*args, feedback=False, **kwargs):
+    """Pass feedback across the next dashboard redraw without changing console output."""
     view = active_dashboard()
     if view:
-        view.add(" ".join(map(str, args)))
+        view.add(" ".join(map(str, args)), feedback=feedback)
         return
     print(*args, **kwargs)
 

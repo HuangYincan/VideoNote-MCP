@@ -7,12 +7,42 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import lru_cache
 from importlib.resources import files
+from pathlib import Path
 
+LANGUAGES = {"zh": "简体中文", "en": "English"}
 _language = ContextVar("setup_language", default="zh")
 
 
+def _preference_path() -> Path:
+    # Keep setup-only state separate from model credentials and the MCP get_config response.
+    return Path(os.environ.get("VIDEONOTE_CONFIG_DIR", "config")) / "setup_ui.json"
+
+
 def default_language() -> str:
-    return "en" if os.getenv("VIDEONOTE_UI_LANG", "").strip().lower() == "en" else "zh"
+    """An explicit menu choice takes precedence over the environment default."""
+    try:
+        saved = json.loads(_preference_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        saved = None
+    language = saved.get("language") if isinstance(saved, dict) else None
+    if isinstance(language, str) and language in LANGUAGES:
+        return language
+    fallback = os.getenv("VIDEONOTE_UI_LANG", "").strip().lower()
+    return fallback if fallback in LANGUAGES else "zh"
+
+
+def current_language() -> str:
+    return _language.get()
+
+
+def save_language(language: str) -> None:
+    """Only the picker persists a choice. The enclosing setup session restores its caller."""
+    from app.utils.json_store import write_json_atomic
+
+    if language not in LANGUAGES:
+        raise ValueError(language)
+    write_json_atomic(_preference_path(), {"language": language})
+    _language.set(language)
 
 
 @contextmanager

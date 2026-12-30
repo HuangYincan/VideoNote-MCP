@@ -233,11 +233,17 @@ def main():
                "PYTHONIOENCODING": "utf-8", "VIDEONOTE_DATA_DIR": str(root / "setup")}
         if os.name == "nt":
             env["SYSTEMROOT"] = os.environ["SYSTEMROOT"]  # Required by asyncio on Windows.
-        settings = subprocess.run(
-            [sys.executable, "-m", "videonote_mcp", "setup", "--lang", "en", "--plain"],
-            cwd=root, env=env, input="8\n", stdout=subprocess.PIPE, encoding="utf-8", check=True, timeout=60,
-        )
-        assert "1. Agents" in settings.stdout and "Exited setup" in settings.stdout
+
+        def setup(answers, *args):
+            return subprocess.run(
+                [sys.executable, "-m", "videonote_mcp", "setup", "--plain", *args],
+                cwd=root, env=env, input=answers, stdout=subprocess.PIPE, encoding="utf-8", check=True, timeout=60,
+            ).stdout
+
+        switched = setup("9\n2\n8\n", "--lang", "zh")
+        assert "9. 语言 / Language" in switched and "1. Agents" in switched and "Exited setup" in switched
+        assert "1. Agents" in setup("8\n")  # A fresh process uses the saved language.
+        assert "1. Agent 管理" in setup("8\n", "--lang", "zh")
         asyncio.run(smoke(package_root, root / "data"))
 
 
