@@ -1201,3 +1201,13 @@ v0.1.1 → v0.1.2 的主要变更（详见下方各「维护」节点块；稳�
 
 - [#87](https://github.com/HuangYincan/VideoNote-MCP/pull/87) 为设置向导加入英文界面。全屏、方向键和数字菜单均可切换语言，原有数字选项 1 到 8 保持不变。
 - 只有在界面中确认选择才会保存语言偏好。尚未选择时，可用 `VIDEONOTE_UI_LANG=en` 默认打开英文界面。切换语言不会更改笔记、转写内容或模型配置。
+
+## v0.3.2 · Agent 设置、任务清理与长视频转写
+
+- 新增 `update_config` 和 `videonote config show/set/reset`。助手可预览、修改或重置 17 项非敏感偏好。用 `get_config().preferences` 读回，密钥与登录仍由用户在本机处理。
+- **清理脚本需更新**。`cleanup` 默认只预览。单任务执行传完整 `task_id` 和 `dry_run=False`，全局执行传 `all_tasks=True, dry_run=False`。新增范围互斥检查，删除或索引更新部分失败时返回 `ok=false`。
+- 原有 11 个工具保留名称，全部 12 个工具提供标题、参数说明和副作用注解。拒绝未知参数，`process_media` 不再展示禁止传入的 `hf_token`。
+- 素材状态最多预览 50 段。按 `meta.next_segment_range` 逐页读完转写，文件导出仍使用全文。完成、失败和取消后的耗时停止增长。批量提交的返回链接去掉签名参数。
+- `get_config` 提供实际使用的 `note_defaults`。停用的供应商不参与生成和联网探测。体检增加 ffprobe 检查及普通任务余量，模型缓存不可访问时仍可读取其余诊断。
+- Docker 预装锁定的依赖及 FFmpeg，使用非 root 用户直接启动安装入口，模型缓存位于 `/app/data/models`。
+- 修复全新安装时 PyAV 19 与 faster-whisper 1.2.1 不兼容导致的音频解码失败。安装包测试现在会实际解码一段 MP4 音轨。

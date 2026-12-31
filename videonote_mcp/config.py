@@ -14,6 +14,7 @@ DATABASE_URL / NOTE_OUTPUT_DIR 等环境变量。
 import logging
 import os
 import threading
+from contextlib import contextmanager
 from pathlib import Path
 
 from videonote_mcp.crypto import decrypt_value, encrypt_value
@@ -118,7 +119,7 @@ def env_int(name: str, default: int) -> int:
         return default
 
 
-def resolve_int_config(key: str, env_name: str, default: int) -> int:
+def resolve_int_config(key: str, env_name: str, default: int, *, config: dict | None = None) -> int:
     """解析 app_config 整数配置：垃圾值 warning 后回退 env/默认（#116）。
 
     MCP 与 CLI 向导共用入口（#120 前 CLI 各自裸 int()，垃圾值每次进循环就崩）。
@@ -128,7 +129,7 @@ def resolve_int_config(key: str, env_name: str, default: int) -> int:
     被当 falsy 吞掉、app_config 优先级倒挂给 env。is not None 判断 + int() 防御
     两处一起修（与 #107 default_export_formats 同族）。
     """
-    raw = get_app_config().get(key)
+    raw = (get_app_config() if config is None else config).get(key)
     if raw is not None:
         try:
             return int(raw)
@@ -137,7 +138,7 @@ def resolve_int_config(key: str, env_name: str, default: int) -> int:
     return env_int(env_name, default)
 
 
-def resolve_bool_config(key: str, env_name: str, default: bool) -> bool:
+def resolve_bool_config(key: str, env_name: str, default: bool, *, config: dict | None = None) -> bool:
     """解析 app_config 布尔配置：垃圾值 warning 后回退 env/默认（#130 A1）。
 
     与 resolve_int_config 同族：`bool(get_app_config().get(key, env_bool(...)))` 的
@@ -145,7 +146,7 @@ def resolve_bool_config(key: str, env_name: str, default: bool) -> bool:
     翻转开启——视频理解/弹幕评论/截图开关一旦手滑全开。bool 语义用与 env_bool
     相同的词表（true/false/1/0/yes/no/on/off，大小写不敏感）；真 bool 直通。
     """
-    raw = get_app_config().get(key)
+    raw = (get_app_config() if config is None else config).get(key)
     if raw is not None:
         if isinstance(raw, bool):
             return raw
@@ -172,17 +173,17 @@ def env_json_list(name: str, default):
         return default
 
 
-def resolve_default_export_formats() -> list:
+def resolve_default_export_formats(*, config: dict | None = None) -> list:
     """导出格式缺省链：app_config（须为列表）→ env（JSON 列表）→ []。
 
     非列表垃圾配置会遮蔽 env 回退（truthy 值令 `or` 短路）→ 打 warning 后回退
     （#107 口径；#124 A4：守卫从 server 抽到此处，CLI export / MCP export_transcript /
     自动导出三处同源，不再各自实现）。"""
-    cfg = get_app_config().get("default_export_formats")
+    cfg = (get_app_config() if config is None else config).get("default_export_formats")
     if cfg is not None and not isinstance(cfg, list):
         logger.warning("app_config.default_export_formats 不是列表（%r），忽略改用环境/默认", cfg)
         cfg = None
-    return cfg or env_json_list("VIDEONOTE_DEFAULT_EXPORT_FORMATS", [])
+    return cfg if cfg is not None else env_json_list("VIDEONOTE_DEFAULT_EXPORT_FORMATS", [])
 
 
 def setup_environment() -> Path:
@@ -251,6 +252,17 @@ def setup_environment() -> Path:
 
 _APP_CONFIG_LOCK = threading.Lock()
 
+
+@contextmanager
+def settings_lock():
+    """串行化本机设置向导、config 命令及 MCP 更新的读改写。"""
+    from filelock import FileLock
+
+    root = Path(os.environ.get("VIDEONOTE_CONFIG_DIR", "config"))
+    root.mkdir(parents=True, exist_ok=True)
+    with _APP_CONFIG_LOCK, FileLock(root / ".preferences.lock", timeout=5):
+        yield
+
 # app_config 里需要落盘加密的敏感字段（docs/05 #29）
 _SENSITIVE_CONFIG_KEYS = ("hf_token", "video_local_api_key", "video_remote_api_key", "video_gemini_api_key")
 
@@ -309,18 +321,13 @@ def _write_app_config(cfg: dict) -> None:
 
 
 def set_app_config(key: str, value) -> None:
-    """持久化应用配置（进程内 threading.Lock + 原子写）。
-
-    #123 A10：锁只保证**单进程内**多线程不互相覆盖读-改-写；双进程并发写仍可能
-    丢更新（各自读旧值再写回）。原子写（tmp+replace）保证文件不损坏，不保证
-    跨进程合并。CLI 与 MCP server 是独立进程，不要在两端同时改同一 app_config。
-    """
+    """加锁更新应用配置，保留其它设置。"""
     update_app_config({key: value})
 
 
 def update_app_config(values: dict) -> None:
     """Commit related endpoint and credential changes together."""
-    with _APP_CONFIG_LOCK:
+    with settings_lock():
         cfg = get_app_config()
         cfg.update(values)
         _write_app_config(cfg)
@@ -331,7 +338,7 @@ def remove_app_config(key: str) -> None:
 
     用于「清除默认模型」等场景：必须删 key，而不是写成 null。
     """
-    with _APP_CONFIG_LOCK:
+    with settings_lock():
         cfg = get_app_config()
         if key not in cfg:
             return

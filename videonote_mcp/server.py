@@ -22,7 +22,7 @@ import uuid
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any, Dict, List, Literal, Optional
+from typing import Annotated, Any, Dict, List, Literal, Optional, get_args
 
 from videonote_mcp import __version__ as _SERVER_VERSION
 from videonote_mcp.config import (
@@ -96,7 +96,8 @@ except Exception:
 
 # app.* 相关导入必须在 setup_environment() 之后 —— 否则 VIDEONOTE_DATA_DIR/CONFIG_DIR 未设置，
 # logger/配置会用 CWD 相对路径建 config/logs（在笔记目录里出现多余文件夹）。
-from mcp.server.fastmcp import FastMCP
+from pydantic import Field, StrictBool
+from pydantic.json_schema import SkipJsonSchema
 
 # vendored 核心流水线
 from app.db.engine import get_engine
@@ -136,6 +137,8 @@ from app.utils.url_safety import (
     sanitize_error_url,
     sanitize_url,
 )
+from videonote_mcp import preferences
+from videonote_mcp import tool_schema as schema
 from videonote_mcp.provider_probe import probe_models
 from videonote_mcp.video_config import media_mode as resolve_media_mode
 from videonote_mcp.video_config import video_settings
@@ -144,24 +147,14 @@ logger = get_logger(__name__)
 
 # 枚举白名单：schema 以 Literal 呈现（Agent 可见合法值），非法值显式报错而非静默降级
 # （get_style_format / get_format_function 对未知值返回空串——静默无风格笔记）。
-Style = Literal[
-    "minimal", "detailed", "academic", "tutorial", "xiaohongshu",
-    "life_journal", "task_oriented", "business", "meeting_minutes",
-]
-NoteFormat = Literal["toc", "link", "screenshot", "summary"]
-
-_STYLE_VALUES = (
-    "minimal", "detailed", "academic", "tutorial", "xiaohongshu",
-    "life_journal", "task_oriented", "business", "meeting_minutes",
-)
-_FORMAT_VALUES = ("toc", "link", "screenshot", "summary")
+_STYLE_VALUES = get_args(schema.Style)
+_FORMAT_VALUES = get_args(schema.NoteFormat)
 
 
 def _check_style_and_format(style, formats) -> None:
     """显式传入的 style/format 必须命中白名单。
 
-    schema enum 只约束客户端生成参数（MCP 服务端不做运行时校验），
-    直接调用函数/老客户端仍可能传非法值——静默降级成「无风格笔记」太隐蔽，入口显式报错。
+    MCP 绑定参数时校验枚举，直接调用 Python 函数时同样显式校验，避免静默降级。
     默认值路径（setup 配置）不在校验范围：配置是用户自持的，坏值走原有行为。
 
     formats 非列表（如字符串 "toc"）曾穿透到 `set(formats)` 被拆成字符集——
@@ -229,7 +222,7 @@ def _coerce_int(value, default: int, clamp_min: Optional[int] = None) -> int:
 init_db()
 seed_default_providers()
 
-mcp = FastMCP("videonote", website_url=REPOSITORY_URL, instructions=SERVER_INSTRUCTIONS)
+mcp = schema.VideoNoteMCP("videonote", website_url=REPOSITORY_URL, instructions=SERVER_INSTRUCTIONS)
 # SDK 1.x FastMCP 未暴露 version 参数；低层 Server 支持该字段，避免初始化回报 SDK 版本。
 mcp._mcp_server.version = _SERVER_VERSION
 
@@ -288,6 +281,7 @@ _batch_ctx = threading.local()  # batch_generate_notes 内部批量提交的旁�
 _status_memory: Dict[str, dict] = {}
 # 内存快照上限（#123 A9）：持续写盘故障时快照只增不删会无界积累——超限按最旧淘汰
 _STATUS_MEMORY_MAX = 512
+_TERMINAL_STATUSES = {"SUCCESS", "FAILED", "CANCELLED"}
 # Signed share parameters never belong in source.json or public task results.
 _signed_shares = ShareCache(ttl=600, limit=32)
 
@@ -354,7 +348,10 @@ def _write_status(
     safe_message = sanitize_error_text(message) if message else ""
     if safe_message:
         data["message"] = safe_message
-    data["started_at"] = started if started is not None else time.time()
+    now = time.time()
+    data["started_at"] = started if started is not None else now
+    if data["status"] in _TERMINAL_STATUSES:
+        data["finished_at"] = now
     # 写盘前更新内存快照：磁盘满/权限故障时状态查询可回退（见 #118）
     with _tasks_lock:
         _status_memory[task_id] = data
@@ -376,7 +373,7 @@ def _write_status(
         file_written = True
         # 终态已落盘且不再变化：弹内存快照，防长生命周期 server 无界增长
         # （写盘失败时保留——快照是读盘损坏时的唯一回退，#121 C9）
-        if data["status"] in {"SUCCESS", "FAILED", "CANCELLED"}:
+        if data["status"] in _TERMINAL_STATUSES:
             with _tasks_lock:
                 _status_memory.pop(task_id, None)
     except Exception as exc:  # noqa: BLE001 —— 环境故障（磁盘满/只读）：不裸抛
@@ -426,7 +423,7 @@ def _status_is_terminal(task_id: str) -> bool:
         data = json.loads(
             (NOTE_OUTPUT_DIR / str(task_id) / "status.json").read_text(encoding="utf-8")
         )
-        return isinstance(data, dict) and data.get("status") in ("SUCCESS", "FAILED", "CANCELLED")
+        return isinstance(data, dict) and data.get("status") in _TERMINAL_STATUSES
     except Exception:
         return False
 
@@ -920,31 +917,15 @@ def _guard_remote_url(url: str, platform: str) -> None:
 
 
 def _resolve_default_provider_id() -> Optional[str]:
-    """从 app_config / 已填 key 的供应商推断默认 provider_id。
+    return preferences.default_provider(get_app_config())
 
-    优先 `default_model:{id}` 已配置的供应商；否则取唯一一个有非空 key 的启用供应商。
-    """
-    cfg = get_app_config()
-    keyed: List[str] = []
-    try:
-        rows = ProviderService.get_all_providers() or []
-    except Exception:
-        rows = []
-    for row in rows:
-        pid = row.get("id")
-        if not pid:
-            continue
-        key = (row.get("api_key") or "").strip()
-        if cfg.get(f"default_model:{pid}"):
-            # 默认模型分支也必须校验 key：key 被清空/过期时不选中（否则跑到总结才 401）
-            if key and "*" not in key:
-                return pid
-            continue
-        if key and "*" not in key:
-            keyed.append(pid)
-    if len(keyed) == 1:
-        return keyed[0]
-    return None
+
+def _default_model(provider_id: Optional[str]) -> Optional[str]:
+    return preferences.default_model(get_app_config(), provider_id, get_models_by_provider)
+
+
+def _default_style() -> str:
+    return get_app_config().get("default_style") or env_or("VIDEONOTE_DEFAULT_STYLE") or "detailed"
 
 
 _SENSITIVE_VIA_MCP = (
@@ -1007,58 +988,31 @@ def _media_options(mode, visual, screenshot=False, *, use_video_model=False, age
     return options
 
 
-@mcp.tool()
+@mcp.tool(title="后备模型生成单篇笔记", annotations=schema.SUBMIT)
 def generate_note(
-    video_url: str,
-    platform: Optional[str] = None,
-    quality: str = "medium",
-    provider_id: Optional[str] = None,
-    model_name: Optional[str] = None,
-    format: Optional[List[NoteFormat]] = None,
-    style: Optional[Style] = None,
-    screenshot: Optional[bool] = None,
-    link: bool = False,
-    video_understanding: Optional[bool] = None,
-    video_interval: Optional[int] = None,
-    grid_size: Optional[List[int]] = None,
-    notes_dir: Optional[str] = None,
-    extras: Optional[str] = None,
-    include_comments: Optional[bool] = None,
-    comments_limit: Optional[int] = None,
-    media_mode: Optional[Literal["auto", "speed", "quality"]] = None,
-    intent: str = "",
-    use_video_model: bool = False,
+    video_url: schema.Source,
+    platform: schema.Platform = None,
+    quality: schema.Quality = "medium",
+    provider_id: schema.Provider = None,
+    model_name: schema.Model = None,
+    format: schema.Formats = None,
+    style: schema.NoteStyle = None,
+    screenshot: schema.Screenshot = None,
+    link: schema.Links = False,
+    video_understanding: schema.Visual = None,
+    video_interval: schema.Interval = None,
+    grid_size: schema.Grid = None,
+    notes_dir: schema.NotesDir = None,
+    extras: schema.Extras = None,
+    include_comments: schema.Comments = None,
+    comments_limit: schema.CommentsLimit = None,
+    media_mode: schema.MediaMode = None,
+    intent: schema.Intent = "",
+    use_video_model: schema.VideoModel = False,
 ) -> str:
-    """提交一个视频链接/本地文件，用配置 LLM 异步生成 AI Markdown 笔记。
-
-    后备路径：当前对话 Agent 无法看图，或用户明确要求配置 LLM 时才用。
-    默认路径是 prepare_note_material，由 Agent 自己写笔记。
-
-    - media_mode: auto 按需获取画面（默认），speed 仅读字幕或缓存文字，quality 获取音视频。
-    - use_video_model: 默认 false，由主 Agent 或笔记模型直接使用素材。仅在需要已配置的辅助模型时传 true，远程服务可能上传素材并收费。
-    - intent: 用户的任务目的，如“简要概括”“复现操作步骤”，供 auto 判断。局部问答请直接使用 inspect_video_segment。
-    - video_url: 必填，B 站/YouTube/抖音/快手/小宇宙/小红书链接或本地文件路径；
-    - platform: 可省略，自动识别；
-    - quality: fast / medium / slow；
-    - provider_id: LLM 供应商 id；省略时取 setup 已配默认模型的供应商，或唯一一个已填 key 的供应商；
-    - model_name: 省略时取已配置的默认模型（setup 向导设置），否则取该供应商第一个可用模型；
-    - format: 附加内容，如 ["toc","link","screenshot","summary"]；
-    - style: 输出风格（minimal 精简/detailed 详细/academic 学术/tutorial 教程/xiaohongshu 小红书/life_journal 生活向/task_oriented 任务导向/business 商业风格/meeting_minutes 会议纪要）；不传时用 setup「笔记与导出」 配置的默认（默认 detailed）；显式传入始终覆盖；
-    - extras: 附加到 prompt 末尾的自定义指令（如自定义笔记风格要求）；内置风格用 style，自定义风格用 extras；
-    - include_comments / comments_limit: 是否抓取 B 站弹幕+热门评论作为参考注入 prompt（仅 B 站视频生效）；不传时用 setup 默认（默认关 / 20 条）；显式传入始终覆盖；
-    - video_understanding / video_interval / grid_size: 是否需要画面及拼图参数。省略时按素材策略判断，显式值覆盖默认；
-    - screenshot + format 含 "screenshot": 插入图片，产出便携笔记 note.md + Assets/（相对引用）；不传时用 setup「笔记与导出」 配置的默认（默认关）；显式传入始终覆盖；
-    - notes_dir: 便携笔记的输出目录（可选；缺省 VIDEONOTE_NOTES_DIR 环境变量，再缺省 note_results/{task_id}/；支持 file:// URI）。
-      安全边界：数据目录内的笔记/本地视频路径始终允许；数据目录外默认拒绝（报错注明放行方式），
-      设 VIDEONOTE_ALLOW_EXTERNAL_PATHS=1（或插件设置 allow_external_paths）后放行并只提示。
-
-    转写素材来源（无需配置，自动优先）：平台官方字幕（YouTube/B 站人工+自动字幕、
-    小宇宙官方文稿——需先 `! videonote login xiaoyuzhou`）总是先用；无字幕或获取失败才
-    下载音轨走转写引擎（fast-whisper/groq 等）。小红书无官方字幕，走转写引擎，登录墙请先
-    `! videonote login xiaohongshu`。因此 YouTube/小宇宙有官方字幕的内容不会走本地 Whisper。
-
-    返回 {task_id, status, platform}。之后用 task(task_id) 轮询。SUCCESS 时 result.note_dir 指向 note.md 所在目录（{task_id}/gen/，
-    指定 notes_dir 时另有 result.portable_note_dir 指向便携副本）。
+    """用已配置的后备 LLM 为单个视频生成 Markdown，可能上传素材并产生费用。
+    默认由当前 Agent 写笔记时用 prepare_note_material。播放列表批量生成用 batch_generate_notes。
+    返回 task_id 和 PENDING。用 task 查询，成功后读取 result.markdown 和 note_dir，勿重复提交。
     """
     video_url = share_url(video_url)
     # 先做平台检测/handoff/本地校验——handoff 和「本地文件不存在」不需要 provider
@@ -1094,8 +1048,8 @@ def generate_note(
         provider_id = _resolve_default_provider_id()
     if not provider_id:
         raise ValueError(
-            "需要 provider_id：用 `! videonote providers list` 查看，或在终端运行 `videonote setup` / "
-            "`! videonote providers set <id> --api-key '...'` 配好默认供应商"
+            "需要 provider_id。用 get_config 查看已配置的供应商。可用 update_config 保存 default_provider_id。"
+            "缺少凭证时由用户在本机运行 videonote setup。"
         )
     if _explicit_provider:
         try:
@@ -1104,6 +1058,8 @@ def generate_note(
             raise ValueError(f"读取供应商失败: {sanitize_error_text(exc)}") from exc
         if not _prow:
             raise ValueError(f"供应商不存在: {provider_id}")
+        if not _prow.get("enabled", True):
+            raise ValueError(f"供应商 {provider_id} 已停用，请选择已启用的供应商")
         _pkey = (_prow.get("api_key") or "").strip()
         if not _pkey or "*" in _pkey:
             raise ValueError(
@@ -1112,15 +1068,11 @@ def generate_note(
             )
 
     if not model_name:
-        model_name = get_app_config().get(f"default_model:{provider_id}") or ""
-    if not model_name:
-        models = get_models_by_provider(provider_id)
-        if models:
-            model_name = models[0]["model_name"]
+        model_name = _default_model(provider_id)
     if not model_name:
         raise ValueError(
-            f"供应商 {provider_id} 还没有可用模型：请先 `! videonote providers test {provider_id}` 探测模型；"
-            f"如需指定默认模型，追加 `--default <model>`"
+            f"供应商 {provider_id} 还没有可用模型。用 get_config(provider_id=...) 探测，"
+            "本次传 model_name，持久保存用 update_config 设置 default_provider_id 和 default_model。"
         )
 
     # 视频理解默认：参数没传（None）时用 setup「视频理解」 配置的默认（默认关 / 0→6s）；
@@ -1139,7 +1091,7 @@ def generate_note(
 
     # 风格/截图默认：参数没传（None）时用 setup「笔记与导出」 配置的默认（默认 detailed / 关）
     if style is None:
-        style = get_app_config().get("default_style") or env_or("VIDEONOTE_DEFAULT_STYLE") or "detailed"
+        style = _default_style()
     if screenshot is None:
         screenshot = (resolve_media_mode(get_app_config(), media_mode) != "speed"
                       and _resolve_bool_config("default_screenshot", "VIDEONOTE_DEFAULT_SCREENSHOT", False))
@@ -1201,42 +1153,24 @@ def generate_note(
     )
 
 
-@mcp.tool()
+@mcp.tool(title="准备转写和笔记素材", annotations=schema.SUBMIT)
 def prepare_note_material(
-    video_url: str,
-    platform: Optional[str] = None,
-    video_understanding: Optional[bool] = None,
-    video_interval: Optional[int] = None,
-    grid_size: Optional[List[int]] = None,
-    include_comments: Optional[bool] = None,
-    comments_limit: Optional[int] = None,
-    media_mode: Optional[Literal["auto", "speed", "quality"]] = None,
-    intent: str = "",
-    use_video_model: bool = False,
-    agent_can_view_video: bool = True,
+    video_url: schema.Source,
+    platform: schema.Platform = None,
+    video_understanding: schema.Visual = None,
+    video_interval: schema.Interval = None,
+    grid_size: schema.Grid = None,
+    include_comments: schema.Comments = None,
+    comments_limit: schema.CommentsLimit = None,
+    media_mode: schema.MediaMode = None,
+    intent: schema.Intent = "",
+    use_video_model: schema.VideoModel = False,
+    agent_can_view_video: schema.CanViewVideo = True,
 ) -> str:
-    """提交一个视频链接/本地文件，异步产出「素材包」：转写全文+分段、可选视频帧（file:// 图片）、
-    可选 B 站弹幕/评论、音视频本地路径。不调用 LLM 总结，供 AGENT（Claude Code）读取素材自行写笔记。
-
-    - media_mode: auto 按需获取画面（默认），speed 仅读字幕或缓存文字，quality 获取音视频。
-    - agent_can_view_video: 只有能直接分析连续视频时才为 true。只能看图、抽帧或读文字时，首次调用就传 false，
-      需要画面时直接用支持视频输入的辅助模型。远程服务可能上传素材并收费，须符合用户授权。
-    - use_video_model: 用户指定辅助模型时传 true。仅需文字时用 speed。
-    - intent: auto 遇到具体时间点或第 N 步会转为片段任务（kind=segment），不会先下载整片。
-    - video_url: 必填，B 站/YouTube/抖音/快手/小宇宙/小红书链接或本地文件路径；
-    - platform: 可省略，自动识别；
-    - 需要画面时默认把 video_path 交给能看视频的 Agent，不预先拼图。仅需抽帧预览时显式传
-      video_understanding=true，可设置 video_interval（秒）和 grid_size（如 [3,3]）。
-      拼图见 result.frames，模型观察见 result.visual_analysis；
-    - include_comments / comments_limit: 是否抓取 B 站弹幕+热门评论（仅 B 站视频生效；默认关 / 20 条）。
-
-    无需配置总结 LLM，视频服务可选。返回 {task_id, status: PENDING, kind: material}。
-    之后用 task(task_id) 轮询；SUCCESS 时 result 含
-    {kind: material, title, transcript, frames, comments_danmaku, video_path, audio_path}。
-    transcript 优先来自平台官方字幕（YouTube/B 站人工+自动字幕、小宇宙官方文稿），无字幕才走转写引擎。
-    Agent 写完笔记后必须根据内容拟定简短具体的任务名（优先采用笔记标题），
-    调用 task(task_id, action="rename", title="语义任务名") 回写名称，再向用户交付。
-    这是默认路径（当前对话 Agent 写笔记）。配置 LLM 后备请用 generate_note。
+    """整片转写或由当前 Agent 写笔记的首选。优先使用字幕，无需总结模型。仅问某一步或时刻时用 inspect_video_segment。
+    只能看图或文字时传 agent_can_view_video=false。需要画面时可能调用辅助模型，远程上传和费用须获授权。
+    返回 task_id，轮询 task 后读取 result.transcript、video_path 和 visual_analysis。写完笔记后必须调用
+    task(task_id, action="rename", title="笔记标题") 保存名称。
     """
     from app.services.segment_intent import target
 
@@ -1306,32 +1240,25 @@ def prepare_note_material(
     )
 
 
-@mcp.tool()
+@mcp.tool(title="定位或回看视频片段", annotations=schema.SUBMIT)
 def inspect_video_segment(
-    task_id: str = "", start: Optional[float] = None, end: Optional[float] = None,
-    question: str = "", video_url: str = "", at: Optional[float] = None,
-    step: Optional[int] = None, allow_full_download: bool = False, locate_only: bool = False,
-    search_start: Optional[float] = None, search_end: Optional[float] = None,
-    use_video_model: bool = False,
-    agent_can_view_video: bool = True,
+    task_id: Annotated[str, Field(description="复用成功任务的完整 ID。与 video_url 二选一，确认整片下载时传待确认的片段任务 ID。")] = "",
+    start: Annotated[float | None, Field(description="片段起点，原片秒数。与 end 同传，不与 at 或 step 混用。", ge=0)] = None,
+    end: Annotated[float | None, Field(description="片段终点，原片秒数，须大于 start。", gt=0)] = None,
+    question: Annotated[str, Field(description="用户的原问题。可据此推断时间或步骤序号，续查时保留，勿包含凭证。", max_length=2000)] = "",
+    video_url: Annotated[str, Field(description="首次定位时提供视频链接、单条分享文案或本地文件。已有 task_id 时省略。")] = "",
+    at: Annotated[float | None, Field(description="原片中的时间点，单位秒。取前后各 5 秒，不与范围或步骤混用。", ge=0)] = None,
+    step: Annotated[int | None, Field(description="从 1 开始的步骤序号。已知具体时间时改用 at 或 start/end。", ge=1)] = None,
+    allow_full_download: Annotated[StrictBool, Field(description="仅在 needs_confirmation=true 且用户明确同意后启用，沿用原问题和任务 ID，省略所有范围。")] = False,
+    locate_only: Annotated[bool, Field(description="仅定位步骤或小问的时间边界，核对 evidence 后再决定是否取片段。")] = False,
+    search_start: Annotated[float | None, Field(description="限定步骤定位的起始秒数，须与 search_end 成对传入。", ge=0)] = None,
+    search_end: Annotated[float | None, Field(description="限定步骤定位的结束秒数，须大于 search_start。", gt=0)] = None,
+    use_video_model: schema.VideoModel = False,
+    agent_can_view_video: schema.CanViewVideo = True,
 ) -> str:
-    """局部问答首选此工具。直接交 video_url 或已有成功 task_id，二选一，无需先做整片任务。
-
-    能直接分析连续视频时，使用自己的视频工具打开 clips[].path，片内 0 秒对应 clips[].start。
-    只能看图片、抽帧或读文字时，首次调用就传 agent_can_view_video=false，直接调用辅助视频模型。
-    无法打开已取回的视频时，传上次片段 task_id、原问题和 agent_can_view_video=false 复用片段。
-    不要先用拼图或单帧推断过程。用户明确指定辅助分析可传 use_video_model=true。
-    远程服务可能上传素材并收费，须符合用户授权。仅定位不调用视频模型。
-    at=97 查看第 1 分 37 秒前后各 5 秒；或给 start/end（秒，按每段最多 60 秒处理）；或 step=2
-    从已有转写/平台字幕定位第二步。也可仅给 question 如“告诉我第二步的操作过程”或“第二题第一小问”。
-    locate_only=true 仅定位并返回 evidence。字幕不足时检查章节、B 站预览图和有限的本地语音采样。
-    小红书、抖音、快手等可使用简介时间目录。各视频平台定位时可同时传 search_start 和 search_end（原片秒数）
-    缩小搜索范围。它们不表示最终回看区间。B 站分 P 用 ?p=N。B 站和 YouTube 的 play_url 可跳转到起点。
-    若 needs_time_range=true，核对 locator.candidates 和可用的 locator.preview_sheet 后提供 start/end。
-    返回新 task_id，轮询 task 并向用户汇报 stage/message/elapsed_secs。
-    result.needs_confirmation=true 表示尚未下载整片、等待用户决定。先告知耗时和空间风险，
-    仅在用户明确同意后使用该次返回的 task_id、原问题和 allow_full_download=true 重新提交，保留 agent_can_view_video。
-    仅要求字幕时不要使用此工具。不要在问题中包含凭证。
+    """回答局部画面问题。以 video_url 或 task_id 指定来源，再选 at、start/end、step 或可定位的问题。
+    只能看图或文字时传 agent_can_view_video=false。返回新 task_id，用 task 轮询后看 result.clips。
+    needs_time_range 时核对 locator.candidates。needs_confirmation 时先征得用户同意，禁止擅自整片下载。
     """
     from app.services.segment_intent import target
     from videonote_mcp.segment import SegmentRequest, load_source
@@ -1442,12 +1369,24 @@ def _stage_label(status: str) -> str:
     }.get(status, status)
 
 
-def _task_status(task_id: str) -> str:
-    """查询任务进度（轻量快照）。SUCCESS 时 result 含 markdown / note_dir / title。
+def _elapsed_seconds(data: dict, status_file: Path) -> Optional[float]:
+    """运行中按当前时间计时，终态按完成时间计时，旧任务用状态文件时间近似。"""
+    try:
+        started = float(data.get("started_at"))
+        if data["status"] in _TERMINAL_STATUSES:
+            finished = float(data["finished_at"]) if "finished_at" in data else status_file.stat().st_mtime
+        else:
+            finished = time.time()
+        elapsed = finished - started
+        if math.isfinite(elapsed):
+            return round(max(0.0, elapsed), 1)
+    except (OSError, TypeError, ValueError, OverflowError):
+        pass
+    return None
 
-    默认**不含完整转写**——转写可能数万 token，一次调用就会撑爆 context。需要转写文本：
-    用 `task(task_id, action="transcript")` 按需取（支持按段切片 / "all" 全文）。
-    """
+
+def _task_status(task_id: str) -> str:
+    """查询任务进度。笔记不附转写，素材任务最多附转写的第一页。"""
     task_id = _validate_task_id(task_id)
     task_dir = NOTE_OUTPUT_DIR / str(task_id)
     status_file = task_dir / "status.json"
@@ -1484,20 +1423,18 @@ def _task_status(task_id: str) -> str:
             )
 
     status = data["status"]
-    started = data.get("started_at")
-    try:
-        elapsed = round(time.time() - float(started), 1) if started else None
-    except (TypeError, ValueError):
-        # started_at 损坏（旧版本/手工编辑）不影响状态查询（docs 审计 H 组）
-        elapsed = None
+    elapsed = _elapsed_seconds(data, status_file)
     result = None
     result_error = None
     result_pending = False
+    next_range = None
     result_file = task_dir / "result.json"
     if status == "SUCCESS" and result_file.exists():
         try:
             result = json.loads(result_file.read_text(encoding="utf-8"))
-            if isinstance(result, dict) and isinstance(result.get("audio_meta"), dict):
+            if not isinstance(result, dict):
+                raise ValueError("result.json 必须是 JSON 对象")
+            if isinstance(result.get("audio_meta"), dict):
                 # 兼容旧任务：历史 result.json 可能含完整 yt-dlp raw_info。
                 # 读取时投影而不改写磁盘，避免旧签名 URL 再经 MCP 返回。
                 result["audio_meta"] = _public_audio_meta(result["audio_meta"])
@@ -1513,6 +1450,9 @@ def _task_status(task_id: str) -> str:
             tr = result.get("transcript")
             if isinstance(tr, dict):
                 tr.pop("raw", None)
+                if len(tr.get("segments") or []) > _TRANSCRIPT_DEFAULT_SEGMENTS:
+                    tr.update(_transcript_page(tr, 0, _TRANSCRIPT_DEFAULT_SEGMENTS))
+                    next_range = tr["meta"]["next_segment_range"]
             if result and result.get("markdown"):
                 # 便携笔记模式 markdown 里是 Assets/ 相对引用（相对 note_dir=gen/，见 G2）；
                 # base_dir=note_dir 让 Agent 拿到的 markdown 图片可被直接 Read
@@ -1525,6 +1465,7 @@ def _task_status(task_id: str) -> str:
             # result.json 损坏（写盘中断/磁盘故障）：status 是 SUCCESS 但内容不可读。
             # 与 status.json 的 #118 快照回退不同，result 无法重建——显式标 result_error，
             # 让 Agent 能区分「成功但内容不可读」与「任务不存在」（#124 A10）
+            result = None
             logger.error(f"读取结果文件失败 task_id={task_id}: {sanitize_error_text(e)}")
             result_error = f"结果文件读取失败（可能写盘中断）: {sanitize_error_text(e)}"
     elif status == "SUCCESS":
@@ -1540,6 +1481,11 @@ def _task_status(task_id: str) -> str:
         "task_id": task_id,
         "result": result,
     }
+    if status == "FAILED":
+        payload["next_steps"] = [
+            "停止轮询，检查 message 和 health_check 的失败项。修复后用原始输入重新提交失败条目，"
+            "不要重提已成功的条目。重试可能产生新的下载或模型费用，须符合用户授权。"
+        ]
     if status == "SUCCESS" and isinstance(result, dict):
         # The index owns the display name; renaming never rewrites raw results or source metadata.
         from app.db.video_task_dao import get_task_title
@@ -1570,6 +1516,11 @@ def _task_status(task_id: str) -> str:
             ]
             if result.get("video_path"):
                 payload["next_steps"].append("优先使用 visual_analysis 中已核实的内容。只有能直接查看视频时才自行分析 video_path，勿根据拼图推断过程。")
+        if next_range:
+            payload.setdefault("next_steps", []).insert(0, (
+                f"当前转写只含首页。用 task(task_id='{task_id}', action='transcript', "
+                f"segment_range='{next_range}') 继续，按 meta.next_segment_range 读到末页再总结全片。"
+            ))
     if status == "ANALYZING" and "正在准备片段" in payload["message"]:
         payload["stage"] = "准备片段中"
     if status == "DOWNLOADING" and "授权" in payload["message"]:
@@ -1708,6 +1659,28 @@ def transcript_resource(task_id: str) -> str:
     return "\n".join(lines)
 
 
+def _transcript_page(transcript: dict, lo: int, hi: int) -> dict:
+    """状态预览与按段读取保持相同的切片和续读语义。"""
+    segments = transcript.get("segments") or []
+    full_text = transcript.get("full_text") or ""
+    total = len(segments)
+    selected = segments[lo:hi]
+    partial = (lo, hi) != (0, total)
+    text = " ".join(seg.get("text", "") for seg in selected) if partial else full_text
+    return {
+        "segments": selected,
+        "full_text": text,
+        "meta": {
+            "total_segments": total,
+            "returned_segments": len(selected),
+            "total_chars": len(full_text),
+            "returned_chars": len(text),
+            "truncated": partial,
+            "next_segment_range": f"{hi}-{min(hi + _TRANSCRIPT_DEFAULT_SEGMENTS, total)}" if hi < total else None,
+        },
+    }
+
+
 def _task_transcript(task_id: str, segment_range: str = "") -> str:
     """读取已完成任务的转写文本（不耗 LLM，从磁盘按需取，避免撑爆 context）。
 
@@ -1732,41 +1705,19 @@ def _task_transcript(task_id: str, segment_range: str = "") -> str:
             ensure_ascii=False,
         )
 
-    segments = transcript.get("segments") or []
-    language = transcript.get("language")
-    full_text = transcript.get("full_text") or ""
-    total = len(segments)
-
     try:
-        lo, hi = _parse_segment_range(segment_range, total)
+        lo, hi = _parse_segment_range(segment_range, len(transcript.get("segments") or []))
     except ValueError as e:
         return json.dumps(
             {"task_id": task_id, "ok": False, "status": _read_task_status(task_id), "message": sanitize_error_text(e)},
             ensure_ascii=False,
         )
-    if (lo, hi) == (0, total):
-        out_segments = segments
-        out_text = full_text
-    else:
-        out_segments = segments[lo:hi]
-        # 与全量 full_text（缓存，空格分隔）同一分隔符（#127 A8）：切片不再 \n 重拼，
-        # Agent 对比「all」与「0-N」的字节数/分词时不失真
-        out_text = " ".join(seg.get("text", "") for seg in out_segments)
-
     return json.dumps(
         {
             "task_id": task_id,
             "ok": True,
-            "language": language,
-            "segments": out_segments,
-            "full_text": out_text,
-            "meta": {
-                "total_segments": total,
-                "returned_segments": len(out_segments),
-                "total_chars": len(full_text),
-                "returned_chars": len(out_text),
-                "truncated": (lo, hi) != (0, total),
-            },
+            "language": transcript.get("language"),
+            **_transcript_page(transcript, lo, hi),
         },
         ensure_ascii=False,
     )
@@ -1865,36 +1816,20 @@ def _task_rename(task_id: str, title: str) -> str:
     return json.dumps({"ok": True, "task_id": task_id, "title": title}, ensure_ascii=False)
 
 
-@mcp.tool()
+@mcp.tool(title="查询或管理单个任务", annotations=schema.MODIFY_LOCAL)
 def task(
-    task_id: str,
-    action: Literal["status", "transcript", "cancel", "rename", "media"] = "status",
-    segment_range: str = "",
-    title: str = "",
-    clip_index: int = 1,
-    media_type: Literal["sheet", "frame", "audio"] = "sheet",
-    at: Optional[float] = None,
+    task_id: Annotated[str, Field(description="提交时返回的完整 ID。遗忘时用 list_tasks 查找。")],
+    action: Annotated[Literal["status", "transcript", "cancel", "rename", "media"], Field(description="默认查询状态。其余操作分别读转写、请求取消、改名或取附件。")] = "status",
+    segment_range: Annotated[str, Field(description="transcript 专用。默认前 50 段，50-100 为第 51 至 100 段，50- 为其余，all 为全文。")] = "",
+    title: Annotated[str, Field(description="rename 必填。成功任务的新名称，单行 1–120 个字符。")] = "",
+    clip_index: Annotated[int, Field(description="media 专用。成功片段任务中的片段序号，从 1 开始。", ge=1)] = 1,
+    media_type: Annotated[Literal["sheet", "frame", "audio"], Field(description="media 专用。sheet 为时间拼图，frame 为指定帧，audio 为片段音频。")] = "sheet",
+    at: Annotated[float | None, Field(description="media_type=frame 时必填，使用原片秒数。", ge=0)] = None,
 ) -> str:
-    """查询、取消或命名单个任务。
-
-    - action="media"：按需读取成功片段任务中的一段素材，clip_index 从 1 开始。
-      media_type="sheet" 返回时间拼图，"frame" 配合 at=原片秒数取单帧，"audio" 返回该片段的声音。
-      拼图、单帧仅用于明确要求截图或核对细节。不能看连续视频时，直接用 inspect_video_segment 的
-      agent_can_view_video=false 调用辅助模型。附件会交给当前宿主客户端，仅在允许分享素材时使用。
-
-    - action="status"（默认）：轻量状态快照——SUCCESS 时 result 含 markdown / note_dir / title。
-      默认不含完整转写（数万 token 会撑爆 context）；需转写走 action="transcript"；
-    - action="transcript"：按需分段读取已完成任务的转写（segment_range 空=前 50 段、
-      "all"=全文、"50-"续取，meta.truncated 提示续取）；任务未成功/无转写时 ok:false；
-    - action="cancel"：协作式取消进行中/排队任务（在下一阶段边界生效，LLM 总结每 chunk 检查）。
-    - action="rename"：为 SUCCESS 任务保存语义名称，title 必填（1–120 个字符的单行文本）。
-      Agent 写完笔记后必须根据内容拟名（优先采用笔记标题），回写后再交付。
-      仅更新展示名称，task_id、目录、原始来源及生成内容保持稳定；可重复调用修改名称。
-
-    segment_range 仅 transcript 分支生效，title 仅 rename 分支生效。返回结构随 action 不同：
-    status → {status, stage, elapsed_secs, message, task_id, result}；
-    transcript → {task_id, ok, language, segments, full_text, meta}；
-    cancel → {ok, task_id, status, message?}；rename → {ok, task_id, title} 或 {ok:false, task_id, status, message}。
+    """查询进度或读取结果。status 返回阶段、耗时和消息，SUCCESS 时含 result。FAILED 或 CANCELLED 时停止轮询，失败看 next_steps。
+    素材状态最多附前 50 段。用 transcript 和 meta.next_segment_range 续读到 null，写文件用 process_media 的 export。
+    media 会将附件交给宿主，仅在允许分享时使用。
+    rename 只改显示名称。cancel 请求协作式取消，需继续查询直至终态。删除文件用 cleanup。
     """
     task_id = _validate_task_id(task_id)
     if action == "status":
@@ -1915,14 +1850,14 @@ def task(
     raise ValueError(f"action 必须是 status / transcript / cancel / rename / media，收到: {action!r}")
 
 
-@mcp.tool()
-def list_tasks(limit: Optional[int] = None, offset: int = 0) -> str:
-    """列出任务（全局索引 video_tasks 表），按创建时间倒序。
-
-    - limit: 可选，最多返回条数（缺省全部）；offset: 可选，跳过条数（配合 limit 分页）。
-    返回 [{task_id, title, status, summary, platform, created_at, note_dir}]——
-    向用户展示任务时，优先使用标题、状态和创建时间。同名任务可用来源平台和
-    短 ID 区分。后续查询及清理请始终传完整 task_id。
+@mcp.tool(title="查找历史任务", annotations=schema.READ_LOCAL)
+def list_tasks(
+    limit: Annotated[int | None, Field(description="最多返回的任务数。省略返回全部，0 返回空列表。")] = None,
+    offset: Annotated[int, Field(description="跳过前几条记录，负数按 0 处理。")] = 0,
+) -> str:
+    """按创建时间倒序查找本地任务，返回含 task_id、标题、平台、状态和创建时间的数组。
+    未知 ID 时先用 limit=20 分页。PENDING 为排队，SUCCESS、FAILED、CANCELLED 为终态。
+    同名时按平台和时间区分，已知完整 ID 时直接用 task 查看进度或结果。
     """
     from app.db.video_task_dao import list_tasks as _list
 
@@ -1938,48 +1873,52 @@ def list_tasks(limit: Optional[int] = None, offset: int = 0) -> str:
     return json.dumps(tasks, ensure_ascii=False)
 
 
-@mcp.tool()
+def _cleanup_response(result: dict) -> str:
+    """保留逐项明细，避免将部分删除或索引更新失败报告为成功。"""
+    cleaned = result.get("cleaned") or {}
+    result["ok"] = not (
+        result.get("errors") or result.get("index_error") or result.get("manifest_error")
+        or any(item.get("errors") for item in cleaned.values())
+    )
+    return json.dumps(result, ensure_ascii=False)
+
+
+@mcp.tool(title="预览或清理任务文件", annotations=schema.MODIFY_LOCAL)
 def cleanup(
-    task_id: Optional[str] = None,
-    dry_run: bool = False,
-    include_note: bool = False,
-    include_config: bool = False,
-    include_models: bool = False,
+    task_id: Annotated[str | None, Field(description="清理单个任务时传完整 ID。省略时预览全局范围，不能与 all_tasks=true 同传。")] = None,
+    dry_run: Annotated[StrictBool, Field(description="默认仅预览。核对清单并获用户确认后，显式传 false 才执行删除。")] = True,
+    include_note: Annotated[StrictBool, Field(description="仅单任务。连同最终笔记、目录内副本和索引一起删除。")] = False,
+    include_config: Annotated[StrictBool, Field(description="仅全局。额外删除数据目录内的配置和凭证，需开启破坏性清理权限。")] = False,
+    include_models: Annotated[StrictBool, Field(description="仅全局。额外删除已下载模型，需开启破坏性清理权限且无下载进行。")] = False,
+    all_tasks: Annotated[StrictBool, Field(description="全局删除必须为 true，会清空全部任务笔记、素材、缓存和索引。")] = False,
 ) -> str:
-    """清理任务产物（合并自 cleanup_note / cleanup_all，#138）。
-
-    - task_id 非空时只清理选中任务。默认清理下载的音视频、转写和临时文件，
-      保留最终笔记、笔记截图和任务记录。include_note=True 会删除任务目录、
-      数据目录内已登记的便携笔记副本和对应索引记录。
-    - task_id 为空 = 全局清理（类似恢复出厂）：清空 note_results / static/screenshots /
-      static/cover / covers / note_cache 与 video_tasks 全局索引；include_config=True 时连
-      config/（LLM key / cookie / 转写设置）一起清；include_models=True 时连 models/
-      （已下载模型）一起清；**logs/ 刻意不清**（#121 C3：MCP 进程持有日志文件 fd）。
-      include_config / include_models 不可逆，**默认拒绝**：设 VIDEONOTE_ALLOW_DESTRUCTIVE_CLEANUP=1
-      （或插件设置 allow_destructive_cleanup）后放行（dry_run 会标注「将拒绝清理」）。
-    - dry_run=True：**先查后清**——单任务列出该任务占用的文件，全局预览
-      would_clean/would_keep/running，都不删任何东西；确认后再去掉 dry_run 执行。
-
-    安全红线（与合并前一致）：单任务仍在运行（或排队中）时拒绝；全局清理有进行中/
-    排队任务时拒绝、include_models=True 且仍有模型后台下载时拒绝（删 models/ 会打断
-    下载线程，#123 A1）。数据目录**外**的便携笔记副本（用户指定 notes_dir 时常见）
-    不删除（沙箱红线），路径经 notes_kept_outside 列出，不会成为无人知晓的孤儿。
-    全局清理的**所有**目标目录（note_results/static/covers/note_cache/config/models）
-    落在数据根外（环境变量指向外部/符号链接到外部）时同样拒绝清理，路径经
-    kept_outside 列出（#140，复扫 A1 修复）。
-
-    参数冲突显式报错（避免静默忽略误导）：单任务模式传 include_config/include_models、
-    全局模式传 include_note 都会 ValueError。
+    """先预览再删除。单任务默认保留笔记、截图和索引。全局删除须同时传 all_tasks=true 和 dry_run=false。
+    有运行或排队任务时拒绝清理对应范围。配置和模型另需 VIDEONOTE_ALLOW_DESTRUCTIVE_CLEANUP=1。
+    检查 ok 和错误明细。日志和数据目录外的副本会保留。
     """
-    if task_id:
+    # 直接调用 Python 函数会绕过 MCP 的 StrictBool，不允许字符串 "false" 被当作授权。
+    if not all(isinstance(flag, bool) for flag in (dry_run, include_note, include_config, include_models, all_tasks)):
+        raise ValueError("清理开关必须使用布尔值 true 或 false")
+    if task_id is not None:
+        if all_tasks:
+            raise ValueError("task_id 与 all_tasks=true 不能同时指定")
         if include_config or include_models:
             raise ValueError("include_config/include_models 仅全局清理生效（不传 task_id 时）")
         tid = _validate_task_id(task_id)
         if dry_run:
             data = list_task_files(tid)
-            if isinstance(data, dict) and "ok" not in data:
-                data["ok"] = True
-            data["dry_run"] = True
+            data.setdefault("ok", True)
+            with _tasks_lock:
+                future = _task_futures.get(tid)
+                running = future is not None and not future.done()
+            data.update(dry_run=True, include_note=include_note, running=running)
+            data["note"] = (
+                "预览未删除文件。确认后将删除任务目录、数据目录内已登记的笔记副本与索引。"
+                if include_note else
+                "预览未删除文件。清理素材时会保留最终笔记、笔记截图与任务索引。"
+            )
+            if running:
+                data["note"] += "任务仍在运行或排队中，暂不能清理。"
             return json.dumps(data, ensure_ascii=False)
         with _tasks_lock:
             future = _task_futures.get(tid)
@@ -1992,12 +1931,12 @@ def cleanup(
                     },
                     ensure_ascii=False,
                 )
-        result = cleanup_task_files(tid, include_note=include_note)
-        result["ok"] = True  # 与拒绝路径 {ok:false} 对称（#125 A11）
-        return json.dumps(result, ensure_ascii=False)
+        return _cleanup_response(cleanup_task_files(tid, include_note=include_note))
     # ---- 全局清理 ----
     if include_note:
         raise ValueError("include_note 仅单任务清理生效（传 task_id 时）")
+    if not dry_run and not all_tasks:
+        raise ValueError("请指定完整 task_id。全局删除须先预览，确认后传 all_tasks=true 和 dry_run=false")
     # 破坏性清理门禁（#142 A1）：删 key/cookie/转写配置与模型不可逆，默认拒绝执行
     # （dry_run 走预览分支，只标注「将拒绝清理」，与数据根外标注同口径）
     destructive = _destructive_cleanup_allowed()
@@ -2057,7 +1996,7 @@ def cleanup(
                 "running_task_ids": running,
                 "would_clean": would_clean,
                 "would_keep": would_keep,
-                "note": "dry_run 未删除任何文件；确认后去掉 dry_run 执行",
+                "note": "预览未删除任何文件。全局删除须经用户确认后传 all_tasks=true 和 dry_run=false",
             },
             ensure_ascii=False,
         )
@@ -2083,9 +2022,7 @@ def cleanup(
                 },
                 ensure_ascii=False,
             )
-    result = cleanup_all_files(include_config=include_config, include_models=include_models)
-    result["ok"] = True  # 与拒绝路径 {ok:false} 对称（#125 A11 同口径，C2）
-    return json.dumps(result, ensure_ascii=False)
+    return _cleanup_response(cleanup_all_files(include_config=include_config, include_models=include_models))
 
 
 def _installed_plugin_version() -> Optional[str]:
@@ -2116,41 +2053,43 @@ def _installed_plugin_version() -> Optional[str]:
     return None
 
 
-@mcp.tool()
+def _transcriber_snapshot() -> tuple[dict, dict]:
+    """模型目录不可用时仍允许查看配置和其余诊断项。"""
+    manager = TranscriberConfigManager()
+    cfg = manager.get_config()
+    try:
+        ready = manager.is_model_ready()
+    except OSError as exc:
+        ready = {
+            "ready": False,
+            "transcriber_type": cfg.get("transcriber_type"),
+            "model_size": cfg.get("whisper_model_size"),
+            "downloading": False,
+            "reason": f"无法访问模型目录，请检查 VIDEONOTE_MODEL_DIR 路径及权限。{sanitize_error_text(exc)}",
+        }
+    return cfg, ready
+
+
+@mcp.tool(title="检查运行环境和任务容量", annotations=schema.READ_NETWORK)
 def health_check(
-    need_provider: bool = False,
-    provider_id: Optional[str] = None,
-    url: str = "",
-    platform: Optional[str] = None,
+    need_provider: Annotated[bool, Field(description="后备 LLM 生成笔记前设为 true，检查本地供应商和模型配置。Agent 自写笔记无需开启。")] = False,
+    provider_id: Annotated[str | None, Field(description="need_provider=true 时要检查的供应商 ID。省略使用默认供应商。")] = None,
+    url: Annotated[str, Field(description="可选视频链接或本地文件。提供时额外解析元数据和时长，可能联网。")] = "",
+    platform: schema.Platform = None,
 ) -> str:
-    """体检（合并自 health_check / preflight，#138）：检查 MCP 运行环境与提交前就绪状态。
-
-    检查项（checks 数组）：ffmpeg、数据库、磁盘剩余、转写器就绪（本地模型已下载/云端 key）、
-    供应商 key 与模型（仅 need_provider=True）、任务队列；url 非空时顺带预解析视频时长
-    （仅参考，不拦截），返回额外 duration_secs。
-
-    返回 {ok, server_version, plugin_version, whisper_models, engine_advice,
-    audio_enhance, keyed_providers, queue_length, max_workers, data_dir, skill_refresh,
-    checks: [{name, ok, detail, code?, next_steps?}], project, duration_secs?}。ok=false 时先解决 detail 里的问题
-    再提交，避免长任务跑到半路才因模型未下载 / 磁盘满失败。
-
-    project 给出官方仓库、安装/使用手册和版本匹配提示；失败检查项的 next_steps 是建议，
-    不会自动安装/清理/改配置。MCP 无法启动时从仓库 README 和客户端日志排查。
-    导出模板用 process_media(action="template")；不要求安装 Skills。
-
-    - need_provider: 默认 False（#151：默认路径是 Agent 写笔记，不需要配置 LLM）。
-      走 generate_note / batch_generate_notes 后备时传 True，才检查供应商 key/模型。
+    """首次使用或排障时检查 FFmpeg、ffprobe、数据库、磁盘、转写器和队列。返回 ok、版本、普通任务余量 available_slots 及 checks。
+    失败时按 next_steps 处理，不会自动安装依赖。
+    仅需解析链接用 inspect_video。读取设置或探测供应商连接用 get_config。
     """
     checks: List[Dict[str, Any]] = []
 
-    ffmpeg_path = shutil.which("ffmpeg")
-    checks.append(
-        {
-            "name": "ffmpeg",
-            "ok": ffmpeg_path is not None,
-            "detail": ffmpeg_path or "未找到 ffmpeg（视频下载/合并可能失败）",
-        }
-    )
+    for binary, impact in (("ffmpeg", "下载和合并"), ("ffprobe", "时长检测和片段回看")):
+        path = shutil.which(binary)
+        checks.append({
+            "name": binary,
+            "ok": path is not None,
+            "detail": path or f"未找到 {binary}（{impact}可能失败）",
+        })
 
     db_ok, db_err = True, ""
     try:
@@ -2191,7 +2130,7 @@ def health_check(
     except OSError as e:
         checks.append({"name": "disk", "ok": False, "detail": f"无法读取磁盘信息: {sanitize_error_text(e)}"})
 
-    ready = TranscriberConfigManager().is_model_ready()
+    cfg, ready = _transcriber_snapshot()
     checks.append(
         {
             "name": "transcriber",
@@ -2209,14 +2148,16 @@ def health_check(
         checks.append({"name": "provider", "ok": p_ok, "detail": p_detail})
 
     with _tasks_lock:
-        running_list = [tid for tid, f in _task_futures.items() if f.running()]
-        queued = len(_task_futures) - len(running_list)
-    # 与 _guard_concurrency 同源（只算 running()）：排队任务不占名额（batch 语义），
-    # 此前用 len(_task_futures) 会把「3 个排队」误报成已满（#115）
-    queue_ok = len(running_list) < _MAX_WORKERS
-    queue_detail = f"{len(running_list)}/{_MAX_WORKERS} 运行中"
+        queue_len = len(_task_futures)
+        running = sum(_future_is_running(f) for f in _task_futures.values())
+        # 普通任务排队时已预占名额。批量任务只占执行线程，不占普通提交名额。
+        available = max(0, _MAX_WORKERS - _active_task_count_locked())
+    queued = queue_len - running
+    queue_ok = available > 0
+    queue_detail = f"{running}/{_MAX_WORKERS} 运行中"
     if queued:
         queue_detail += f"（另 {queued} 排队）"
+    queue_detail += f"，普通任务可提交 {available} 个"
     checks.append({
         "name": "queue",
         "ok": queue_ok,
@@ -2264,7 +2205,6 @@ def health_check(
             )
 
     # ---- 元信息（原 health_check 保留字段；扁平 ffmpeg/db/transcriber 已并入 checks[]，#138）----
-    cfg = TranscriberConfigManager().get_config()
     # 模型列表与 list_transcriber_models 同源（#128 A6）：遍历 registry 的可见模型
     # 而非硬编码 6 档——否则自定义注册模型在 list 显示已下载、health 永远缺席，
     # 两工具给 Agent 互相矛盾的就绪信号
@@ -2273,13 +2213,19 @@ def health_check(
     # 每个模型行区分 downloaded / downloading / failed(+error) / missing：
     # 首次下载大模型被超时/断网打断时，failed 原因不再被吞（docs/05 #34）。
     # 保持历史字段名 size/downloaded，新增 downloading/failed/error（向后兼容）。
-    models = [
-        {
-            **dl_state.status_row(s, check_whisper_model_exists(s, "whisper"), key=s),
-            "size": s,
-        }
-        for s in get_registry().visible_model_names()
-    ]
+    models_error = None
+    try:
+        models = [
+            {
+                **dl_state.status_row(s, check_whisper_model_exists(s, "whisper"), key=s),
+                "size": s,
+            }
+            for s in get_registry().visible_model_names()
+        ]
+    except OSError as exc:
+        # 云端引擎也可以使用此诊断，不能把「无法扫描」误报为「模型未下载」。
+        models = []
+        models_error = f"无法列出本地模型，请检查 VIDEONOTE_MODEL_DIR 路径及权限。{sanitize_error_text(exc)}"
     # 引擎建议：fast-whisper 配 tiny/base 对中文/长视频质量不足（docs/05 #34/#39）。
     # 不做语言自动切换（见 docs/05 #39 评估结论），改为显式提示。
     engine_advice = ""
@@ -2302,13 +2248,10 @@ def health_check(
     try:
         for row in ProviderService.get_all_providers() or []:
             key = (row.get("api_key") or "").strip()
-            if key and "*" not in key:
+            if row.get("enabled", True) and key and "*" not in key:
                 keyed_providers += 1
     except Exception:
         keyed_providers = 0
-    with _tasks_lock:
-        queue_len = len(_task_futures)
-
     add_next_steps(checks)
     failed = [c for c in checks if not c["ok"]]
     payload = {
@@ -2328,6 +2271,7 @@ def health_check(
         },
         "keyed_providers": keyed_providers,
         "queue_length": queue_len,
+        "available_slots": available,
         "max_workers": _MAX_WORKERS,
         "data_dir": str(DATA_DIR),
         "skill_refresh": "",  # 兼容旧客户端字段；MCP 已独立运行，不再提示安装/刷新 Skills。
@@ -2335,6 +2279,8 @@ def health_check(
     }
     if url:
         payload["duration_secs"] = duration_secs
+    if models_error:
+        payload["whisper_models_error"] = models_error
     return json.dumps(payload, ensure_ascii=False)
 
 
@@ -2355,82 +2301,49 @@ def _preflight_provider(provider_id: Optional[str]) -> "tuple[bool, str]":
     """预检供应商：key 已填、模型可解析（与 generate_note 的解析逻辑一致）。"""
     pid = provider_id or _resolve_default_provider_id()
     if not pid:
-        return False, "无已填 key 的供应商：在终端运行 `videonote setup` 配置，或用 `videonote providers set` 更新已有供应商；不要把 API key 发给 Agent"
+        return False, (
+            "无法确定默认供应商。本次可指定 provider_id，保存默认值用 update_config 的 default_provider_id。"
+            "尚未配置时在终端用 `videonote setup` 或 `videonote providers set` 设置，凭证不要发给 Agent。"
+        )
     try:
         row = ProviderService.get_provider_by_id(pid)
     except Exception as exc:
         return False, f"读取供应商失败: {sanitize_error_text(exc)}"
     if not row:
         return False, f"供应商不存在: {pid}"
+    if not row.get("enabled", True):
+        return False, f"供应商 {pid} 已停用，请选择已启用的供应商"
     key = (row.get("api_key") or "").strip()
     if not key or "*" in key:
         return False, f"供应商 {pid} 的 key 为空：`! videonote providers set {pid} --api-key '...'`（不要经 MCP 传 key）"
-    model = get_app_config().get(f"default_model:{pid}") or ""
-    if not model:
-        rows = get_models_by_provider(pid) or []
-        if rows:
-            model = rows[0]["model_name"]
+    model = _default_model(pid)
     if not model:
         return False, (
-            f"供应商 {pid} 没有可用模型：先 `! videonote providers test {pid}` 探测模型；"
-            "如需指定默认模型，追加 `--default <model>`"
+            f"供应商 {pid} 没有可用模型。用 get_config(provider_id=...) 或 videonote providers test 探测。"
+            "用 update_config 保存 default_provider_id 和 default_model。"
         )
     return True, f"{pid}（key 已填，默认模型 {model}）"
 
 
-@mcp.tool()
-def inspect_video(url: str, platform: Optional[str] = None) -> str:
-    """解析视频链接：识别平台 + 检查链接有效性 + 列出可独立生成笔记的条目。
-
-    **只解析、不下载、不提交任务。** 提交前先用它确认链接（原 validate_url 的
-    角色，#136 合并）：空 url / 本地文件不存在 / 内网 SSRF / 平台解析失败 →
-    {ok: false, platform?, error}——generate_note 内部也会校验，这里提前给原因。
-    generic（未知站点）会走 yt-dlp 展开确认（较慢，几秒）。
-    抖音、小红书可粘贴含单条链接的分享文案。小红书优先保留分享短链。若 entries[].use_original_url
-    为 true，后续任务使用用户原链接，避免丢失访问参数，不要在回复中展示签名。
-    抖音使用原生详情接口，空响应时尝试本机浏览器加载公开网页。短链、精选页统一为 /video/{id}。
-    元信息成功不等于下载/转写成功。已扫码仍失败时，先核对 MCP 与 CLI 的版本、
-    data_dir / VIDEONOTE_CONFIG_DIR；附加登录校验或 msToken 初始化未能确认不等于
-    Cookie 过期，不要仅凭这类错误让用户反复扫码。凭证只在终端/官方浏览器输入。
-
-    单视频 {ok, platform, kind: single, title, video_id, total, entries}；
-    多集（B 站分 P / YouTube 播放列表）kind: multi，entries[].url 可直接喂给
-    `prepare_note_material`（默认：当前 Agent 写笔记）或 `generate_note`（后备 LLM）。
-    只要一集 → 用对应 `entries[].url`。要全出：默认每集 `prepare_note_material`；
-    仅当当前 Agent 无法看图或用户要求配置 LLM 时才一条 `batch_generate_notes`。
-    独立链接可逐项提交；并行方式由客户端按用户授权和任务容量安排。
-
-    返回 {ok, platform, kind: single|multi, title, video_id, current_p?,
-    total, truncated, entries:[{p, title, duration, url, video_id}]}。
-    超过 200 条截断（truncated=true）。失败 {ok:false, error}。
+@mcp.tool(title="检查来源并列出视频条目", annotations=schema.READ_NETWORK)
+def inspect_video(
+    url: schema.Source,
+    platform: schema.Platform = None,
+) -> str:
+    """提交前解析平台、分 P 或播放列表。可能联网或打开本机浏览器，不提交转写任务。返回 ok、kind、total、entries 和截断标志，失败看 error。
+    默认逐集把 entries[].url 交给 prepare_note_material。use_original_url 为真时沿用用户原链接并保密签名。后备 LLM 批处理用 batch_generate_notes。
     """
     from app.services.inspect import inspect_video as _inspect
 
     return json.dumps(_inspect(url, platform=platform, local_paths=_local_path_policy()), ensure_ascii=False)
 
 
-@mcp.tool()
-def get_config(provider_id: str = "") -> str:
-    """读取当前配置（只读，不做任何修改；敏感项一律不返回）。
-
-    汇总返回：
-    - project: 官方仓库、README/使用手册入口、当前版本与版本匹配提醒；无需 Skills；
-    - app_config: setup 持久化的默认值（默认供应商/模型、风格、视频理解/弹幕开关、
-      导出格式等，已过滤敏感键）；
-    - providers: 已配置供应商（api_key 掩码）与默认供应商 id；
-    - transcriber: 转写引擎配置与模型就绪状态；
-    - cookie_configured: 已配置 Cookie 的平台名列表（只给布尔状态，不给值）；
-    - transcript_source: 转写素材来源（固定 platform_subtitles_first——平台官方字幕优先，
-      YouTube/B 站人工+自动字幕、小宇宙官方文稿可用时直接用官方字幕，无字幕/获取失败才下载音轨走转写引擎；
-      小宇宙文稿需 `! videonote login xiaoyuzhou`；官方字幕通常比本地 Whisper 更准，且不耗转写引擎资源）；
-    - note_cache: 跨任务转写缓存策略（ttl_days / max_mb / policy=sliding-lru）。
-
-    传 provider_id 时额外对该供应商做连通性探测（用已保存的 key 请求
-    /v1/models，15s 超时；**不接受 key 参数**），返回 {probe: {ok, models, error}}。
-
-    配置修改一律走 CLI（MCP 面不提供写配置工具，凭证红线最干净）：
-    `! videonote providers set <id> --api-key '...'` / `! videonote login bilibili` /
-    `! videonote login xiaohongshu` / `! videonote login douyin` / `! videonote transcriber set ...` / `! videonote transcriber download ...`
+@mcp.tool(title="读取配置与有效默认值", annotations=schema.READ_NETWORK)
+def get_config(
+    provider_id: Annotated[str, Field(description="留空只读本地配置。指定已配置的供应商 ID 时使用保存的凭证请求模型列表，超时 15 秒。")] = "",
+) -> str:
+    """查看 note_defaults、脱敏供应商、转写引擎和已登录平台。指定 provider_id 时另返回 probe 的连通性和模型列表。
+    preferences 给出当前偏好。本次生成可覆盖 style、provider_id 和 model_name。持久修改用 update_config，凭证只在用户终端填写。
     """
     raw = get_app_config()
     _blocked = ("token", "cookie", "api_key", "secret", "password")
@@ -2452,12 +2365,11 @@ def get_config(provider_id: str = "") -> str:
                         video_weights_found=wemm_models.installed(video.model, video.weights_dir))
     except (OSError, ValueError):
         safe["video_config_error"] = "请使用 videonote setup 检查视频配置"
-    default_provider = _resolve_default_provider_id()
+    default_provider = preferences.default_provider(raw)
+    model = preferences.default_model(raw, default_provider, get_models_by_provider)
     if default_provider:
         safe["default_provider_id"] = default_provider
-    mgr = TranscriberConfigManager()
-    cfg = mgr.get_config()
-    ready = mgr.is_model_ready()
+    cfg, ready = _transcriber_snapshot()
     cookie_platforms = sorted(CookieConfigManager().list_all().keys())
     # providers：api_key 已掩码（get_all_providers_safe）；base_url 可能带 user:pass@
     # （中转站鉴权常见形式）——剥离凭据后再进 MCP 输出（#140 A5）
@@ -2468,6 +2380,12 @@ def get_config(provider_id: str = "") -> str:
     result = {
         "project": project_info(_SERVER_VERSION),
         "app_config": safe,
+        "preferences": preferences.effective(raw, cfg, default_provider, model),
+        "note_defaults": {
+            "style": _default_style(),
+            "provider_id": default_provider,
+            "model_name": model,
+        },
         "providers": providers,
         "transcriber": {
             **cfg,
@@ -2491,6 +2409,8 @@ def get_config(provider_id: str = "") -> str:
             raise ValueError(
                 f"供应商不存在: {provider_id}（用 CLI `! videonote providers list` 查看）"
             )
+        if not provider.get("enabled", True):
+            raise ValueError(f"供应商 {provider_id} 已停用，请选择已启用的供应商")
         r = probe_models(
             provider.get("api_key"),
             provider.get("base_url"),
@@ -2504,55 +2424,46 @@ def get_config(provider_id: str = "") -> str:
     return json.dumps(result, ensure_ascii=False, indent=2)
 
 
-@mcp.tool()
-def batch_generate_notes(
-    video_url: str,
-    max_entries: int = 10,
-    platform: Optional[str] = None,
-    quality: str = "medium",
-    provider_id: Optional[str] = None,
-    model_name: Optional[str] = None,
-    format: Optional[List[NoteFormat]] = None,
-    style: Optional[Style] = None,
-    screenshot: Optional[bool] = None,
-    extras: Optional[str] = None,
-    link: bool = False,
-    video_understanding: Optional[bool] = None,
-    video_interval: Optional[int] = None,
-    grid_size: Optional[List[int]] = None,
-    include_comments: Optional[bool] = None,
-    comments_limit: Optional[int] = None,
-    notes_dir: Optional[str] = None,
-    media_mode: Optional[Literal["auto", "speed", "quality"]] = None,
-    intent: str = "",
-    use_video_model: bool = False,
+@mcp.tool(title="修改或重置默认设置", annotations=schema.MODIFY_LOCAL)
+def update_config(
+    changes: Annotated[preferences.PreferencePatch | None, Field(description="要保存的偏好，如 {\"default_style\":\"tutorial\"}。省略或 null 的字段保持原值。")] = None,
+    reset: Annotated[list[str] | None, Field(description="清除指定字段的本地覆盖，恢复环境或内置默认值。仅支持 changes 中的字段名。")] = None,
+    dry_run: Annotated[StrictBool, Field(description="true 仅校验和预览。默认保存，返回 changed、applied 和 warnings。")] = False,
 ) -> str:
-    """对播放列表/合集/分 P 链接批量提交「配置 LLM」笔记任务（服务端逐个排队）。
+    """仅在用户要求改变后续任务的默认设置时使用。临时需求直接传任务参数。设置前后用 get_config 核对 preferences。
+    支持笔记、导出、素材、转写和已配置的供应商。保存时不下载或联网。远程转写和总结可能上传素材并收费，须获授权。
+    密钥、Cookie、服务地址和访问权限不接受修改。登录与凭证由用户在本机处理。
+    """
+    result = preferences.update(changes, reset, dry_run=dry_run, paths=_local_path_policy())
+    return json.dumps(result, ensure_ascii=False)
 
-    这是后备路径：当前对话 Agent 无法看图，或用户明确要求配置 LLM 时才用。
-    默认路径是每集 `prepare_note_material`，由 Agent 自己写笔记。
 
-    参数策略：除 video_url 外全部可选——不传即套 setup 配置的默认
-    （与 generate_note 同款；仅需覆盖时显式传）。每条任务同样优先用平台官方字幕
-    （YouTube/B 站人工+自动字幕），无字幕才走转写引擎。
-
-    - media_mode: auto 按需获取画面（默认），speed 仅读字幕或缓存文字，quality 获取音视频。
-    - use_video_model: 默认 false，由主 Agent 或笔记模型直接使用素材。仅在需要已配置的辅助模型时传 true，远程服务可能上传素材并收费。
-    - intent: 用户的任务目的，如“简要概括”“复现操作步骤”，供 auto 判断。结果含 media_decision 和 visual_analysis。
-    - video_url: 必填，B 站分 P / YouTube 播放列表等可展开为多集的链接；
-    - max_entries: 最多提交条数（默认 10，防 200 集播放列表一次全排；超出截断并标记 truncated）；
-    - 其余参数与 generate_note 一致（quality/provider_id/model_name/style/format/screenshot/
-      extras/link/video_understanding/video_interval/grid_size/include_comments/
-      comments_limit/notes_dir），批量共享同一套风格与格式设置；单集链接退化为单个
-      generate_note 任务。
-
-    内部先 inspect_video 展开条目再逐条提交（单次最多 50 条；batch 显式绕过普通
-    admission，由线程池负责排队；不要并发调用多个 batch）。与默认路径「每集
-    prepare_note_material、Agent 自己写」不同——本工具把配置 LLM 的展开+排队
-    收敛到服务端。
-    返回 {ok, total, submitted, truncated?, errors:[{p, title, url, error}],
-    tasks:[{p, title, duration, url, task_id, status}]}。
-    单条失败不阻断其余；全部失败时 ok=false。之后逐个 task(task_id) 轮询。
+@mcp.tool(title="后备模型批量生成笔记", annotations=schema.SUBMIT)
+def batch_generate_notes(
+    video_url: schema.Source,
+    max_entries: Annotated[int, Field(description="本次最多提交的条目数，限制在 0–50。0 仅解析，submitted=0、ok=false。")] = 10,
+    platform: schema.Platform = None,
+    quality: schema.Quality = "medium",
+    provider_id: schema.Provider = None,
+    model_name: schema.Model = None,
+    format: schema.Formats = None,
+    style: schema.NoteStyle = None,
+    screenshot: schema.Screenshot = None,
+    extras: schema.Extras = None,
+    link: schema.Links = False,
+    video_understanding: schema.Visual = None,
+    video_interval: schema.Interval = None,
+    grid_size: schema.Grid = None,
+    include_comments: schema.Comments = None,
+    comments_limit: schema.CommentsLimit = None,
+    notes_dir: schema.NotesDir = None,
+    media_mode: schema.MediaMode = None,
+    intent: schema.Intent = "",
+    use_video_model: schema.VideoModel = False,
+) -> str:
+    """用已配置的后备 LLM 为一个播放列表或多集链接排队生成笔记，可能逐集上传素材并收费。
+    默认由 Agent 写作时逐集调用 prepare_note_material。仅生成一集时用 generate_note。
+    返回 submitted、tasks、errors 和 remaining。部分成功时仍需检查错误，逐个用 task 查询，勿重提交整批。
     """
     from app.services.inspect import inspect_video as _inspect
 
@@ -2561,6 +2472,7 @@ def batch_generate_notes(
     # 同口径（提交 0 条，仅展开）；负数钳到 0。
     max_entries = _coerce_int(max_entries if max_entries is not None else 10, 10, clamp_min=0)
     max_entries = min(max_entries, 50)  # 上界钳制
+    video_url = share_url(video_url)
     parsed = _inspect(video_url, platform=platform, local_paths=_local_path_policy())
     if not parsed.get("ok"):
         # inspect 失败归一为批量形状（#121 C6）：此前直接透传 inspect 的
@@ -2604,7 +2516,10 @@ def batch_generate_notes(
             notes_dir=notes_dir,
         )
         r = json.loads(raw)
-        return {**entry, "task_id": r.get("task_id"), "status": r.get("status")}
+        # 请求保留原始访问参数，响应只提供不含签名、凭证的页面定位链接。
+        url = entry["url"] if plat == "local" else public_replay_url(entry["url"])
+        return {**entry, "url": url,
+                "task_id": r.get("task_id"), "status": r.get("status")}
 
     if parsed.get("kind") == "single" or not entries:
         # 显式 max_entries=0 与多集路径同口径：只完成解析，不提交任务。
@@ -2657,9 +2572,9 @@ def batch_generate_notes(
             ensure_ascii=False,
         )
 
-    truncated = len(entries) > max_entries
     total = int(parsed.get("total") or len(entries))
     entries = entries[:max_entries]
+    truncated = bool(parsed.get("truncated")) or total > len(entries)
     submitted, errors, tasks = 0, [], []
     _batch_ctx.bypass_guard = True  # 批量语义：超出 worker 数排队等待而非拒绝（#121 C1）
     try:
@@ -2863,48 +2778,22 @@ def _diarize_media(audio_file: str, num_speakers: Optional[int] = None) -> str:
         return json.dumps({"ok": False, "error": sanitize_error_text(exc)}, ensure_ascii=False)
 
 
-@mcp.tool()
+@mcp.tool(title="导出字幕、读取模板或加工音频", annotations=schema.MODIFY_NETWORK)
 def process_media(
-    action: Literal["export", "merge", "diarize", "template"] = "export",
-    task_id: str = "",
-    formats: Optional[List[str]] = None,
-    out_dir: Optional[str] = None,
-    files: Optional[List[str]] = None,
-    audio_file: str = "",
-    num_speakers: Optional[int] = None,
-    hf_token: Optional[str] = None,
-    template_id: str = "",
-    template_file: str = "",
+    action: Annotated[Literal["export", "merge", "diarize", "template"], Field(description="export 导出字幕，template 读或复制模板，merge 合并文件，diarize 分离说话人。")] = "export",
+    task_id: Annotated[str, Field(description="export 必填，提供已有转写的完整任务 ID。")] = "",
+    formats: Annotated[list[Literal["srt", "vtt", "json"]] | None, Field(description="export 的非空格式列表。省略取自动导出配置，未配置时用 srt。", min_length=1)] = None,
+    out_dir: Annotated[str | None, Field(description="数据目录内的输出目录。导出默认写任务 gen，合并默认写 merged，复制模板需新目录。")] = None,
+    files: Annotated[list[str] | None, Field(description="merge 必填，按合并顺序列出至少两个本地音视频文件。", min_length=2)] = None,
+    audio_file: Annotated[str, Field(description="diarize 必填，本地音频或视频文件路径。")] = "",
+    num_speakers: Annotated[int | None, Field(description="diarize 的已知说话人数，省略时自动检测。", ge=1)] = None,
+    hf_token: SkipJsonSchema[str | None] = None,
+    template_id: Annotated[str, Field(description="template 模板 ID。留空列出内置 LaTeX 和 Typst 模板，指定后列出配套文件。")] = "",
+    template_file: Annotated[str, Field(description="template 清单内的文本文件名。无模板 ID 时可读 GUIDE.md，与 out_dir 互斥。")] = "",
 ) -> str:
-    """媒体/转写加工（合并自 export_transcript / merge_audio / diarize_media，#138）。
-
-    - action="export"（默认）：把已完成任务的转写导出为纯格式文件（SRT/VTT/JSON，
-      确定性机械渲染，不调 LLM）。需 task_id；formats 可选（srt/vtt/json，缺省取
-      setup「自动导出」）；out_dir 可选（缺省 note_results/{task_id}/gen/）。
-      优先规范转写缓存，缺失/损坏回退 result.json，不改写原缓存；已知失败/运行中拒绝，
-      UNKNOWN 旧任务可恢复导出但不等于 SUCCESS；转写 Resource 仍要求 SUCCESS。
-      返回 {ok, task_id, formats: {fmt: "file://绝对路径"}, errors: {}}，供 Agent 直接 Read；
-    - action="template"：内置 LaTeX/Typst 模板（非 Skills）。不传 template_id 列目录；
-      传 ID 列配套文件；template_file 读清单中的文本文件，或不传 ID 用 "GUIDE.md" 读离线导出指南。
-      out_dir 显式复制全部配套文件/许可证到新的目录，拒绝覆盖，默认限数据目录内；
-      template_file 与 out_dir 不可同时传。读取不写文件，不接受任意文件路径。
-      由 Agent 基于已有底稿生成 .tex/.typ；不重新转写，不自动编译/安装。PDF 需本机编译器、
-      字体/宏包且实际编译成功；源码包中的样例 PDF 不是用户导出结果。
-    - action="merge"：把多个音频/视频文件合并为一个 16kHz mono wav（FFmpeg concat）。
-      需 files（至少 2 个本地路径，编码可不同）；out_dir 可选（缺省 note_results/merged/）。
-      同 generate_note 安全边界：本地文件/输出目录默认限数据目录内，数据目录外
-      需 VIDEONOTE_ALLOW_EXTERNAL_PATHS=1 放行（#142 A1）。
-      返回 {ok, path: "file://绝对路径"} 或 {ok: false, error}；
-    - action="diarize"：对音频做说话人分离（pyannote，可选依赖），返回说话人时间段。
-      需 audio_file（本地音频/视频文件，自动归一化）；num_speakers 可选（缺省自动检测）。
-      返回 {ok, turns: [{speaker, start, end}], num_speakers} 或 {ok: false, error}。
-
-    **不要传 hf_token**（会进对话上游）：token 只从环境变量 `HUGGINGFACE_HUB_TOKEN`
-    或 `! videonote setup` 写入的 app_config.hf_token 读取；传入非空 hf_token 直接拒绝
-    （与 action 无关——蜜罐参数，防切换 action 绕过凭证红线）。
-
-    参数冲突显式报错：export 缺 task_id、merge 缺 files、diarize 缺 audio_file 各自
-    ValueError；其余参数按 action 分支生效（如 formats 仅 export 用），不强制。
+    """加工已有素材，不重新转写或生成笔记。export 返回文件 URI 和 errors，merge 输出 16 kHz 单声道 WAV，可能覆盖同名文件。
+    template 可离线读取或复制模板，不编译 PDF。diarize 需可选依赖 pyannote，可能下载模型，返回说话人时间段。
+    本地路径默认限数据目录内，凭证只在用户终端配置。
     """
     if hf_token:
         raise ValueError(_SENSITIVE_VIA_MCP)

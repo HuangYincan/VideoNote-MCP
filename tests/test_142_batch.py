@@ -255,7 +255,7 @@ class DestructiveCleanupGateTest(unittest.TestCase):
         old = self._inject({})
         try:
             with mock.patch.object(server, "cleanup_all_files") as m:
-                resp = json.loads(server.cleanup(include_config=True))
+                resp = json.loads(server.cleanup(all_tasks=True, dry_run=False, include_config=True))
             self.assertFalse(resp["ok"])
             self.assertIn(_DESTRUCTIVE, resp["error"])
             m.assert_not_called()
@@ -266,7 +266,7 @@ class DestructiveCleanupGateTest(unittest.TestCase):
         old = self._inject({})
         try:
             with mock.patch.object(server, "cleanup_all_files") as m:
-                resp = json.loads(server.cleanup(include_models=True))
+                resp = json.loads(server.cleanup(all_tasks=True, dry_run=False, include_models=True))
             self.assertFalse(resp["ok"])
             self.assertIn(_DESTRUCTIVE, resp["error"])
             m.assert_not_called()
@@ -280,7 +280,7 @@ class DestructiveCleanupGateTest(unittest.TestCase):
             with mock.patch.object(
                 server, "cleanup_all_files", return_value={"cleaned": [], "kept": []}
             ) as m:
-                resp = json.loads(server.cleanup())
+                resp = json.loads(server.cleanup(all_tasks=True, dry_run=False))
             self.assertTrue(resp["ok"])
             m.assert_called_once_with(include_config=False, include_models=False)
         finally:
@@ -302,7 +302,7 @@ class DestructiveCleanupGateTest(unittest.TestCase):
             with mock.patch.dict("os.environ", {_DESTRUCTIVE: "1"}, clear=False), mock.patch.object(
                 server, "cleanup_all_files", return_value={"cleaned": [], "kept": []}
             ) as m, mock.patch.object(server.dl_state, "downloading_keys", return_value=[]):
-                resp = json.loads(server.cleanup(include_models=True))
+                resp = json.loads(server.cleanup(all_tasks=True, dry_run=False, include_models=True))
             self.assertTrue(resp["ok"])
             m.assert_called_once_with(include_config=False, include_models=True)
         finally:
