@@ -1286,7 +1286,7 @@ class CleanupRunningTaskGuardTest(unittest.TestCase):
         old = self._inject({"live-1": self._fresh_future()})
         try:
             with mock.patch.object(server, "cleanup_task_files") as m:
-                resp = json.loads(server.cleanup("live-1"))
+                resp = json.loads(server.cleanup("live-1", dry_run=False))
             self.assertFalse(resp["ok"])
             self.assertIn("task(action='cancel')", resp["error"])
             m.assert_not_called()
@@ -1301,7 +1301,7 @@ class CleanupRunningTaskGuardTest(unittest.TestCase):
                 return_value={"task_id": "done-1", "include_note": False,
                               "note_kept": True, "deleted": [], "missing": [], "errors": []},
             ) as m:
-                resp = json.loads(server.cleanup("done-1"))
+                resp = json.loads(server.cleanup("done-1", dry_run=False))
             self.assertTrue(resp["note_kept"])  # 正常清理形状，未被拦截
             m.assert_called_once_with("done-1", include_note=False)
         finally:
@@ -1311,7 +1311,7 @@ class CleanupRunningTaskGuardTest(unittest.TestCase):
         old = self._inject({"live-1": self._fresh_future(), "live-2": self._fresh_future()})
         try:
             with mock.patch.object(server, "cleanup_all_files") as m:
-                resp = json.loads(server.cleanup())
+                resp = json.loads(server.cleanup(all_tasks=True, dry_run=False))
             self.assertFalse(resp["ok"])
             self.assertEqual(resp["running"], 2)
             self.assertIn("task(action='cancel')", resp["error"])
@@ -1324,7 +1324,7 @@ class CleanupRunningTaskGuardTest(unittest.TestCase):
         try:
             with mock.patch.object(server, "cleanup_all_files",
                                    return_value={"cleaned": [], "kept": []}) as m:
-                resp = json.loads(server.cleanup())
+                resp = json.loads(server.cleanup(all_tasks=True, dry_run=False))
             self.assertTrue(resp["ok"])  # 成功路径带 ok:true，与拒绝路径 {ok:false} 对称（#126 C2）
             m.assert_called_once_with(include_config=False, include_models=False)
         finally:
@@ -1341,7 +1341,7 @@ class CleanupRunningTaskGuardTest(unittest.TestCase):
                 "os.environ", {"VIDEONOTE_ALLOW_DESTRUCTIVE_CLEANUP": "1"}, clear=False
             ), mock.patch.object(server, "cleanup_all_files") as m, \
                  mock.patch.object(server.dl_state, "downloading_keys", return_value=["small", "mlx-tiny"]):
-                resp = json.loads(server.cleanup(include_models=True))
+                resp = json.loads(server.cleanup(all_tasks=True, dry_run=False, include_models=True))
             self.assertFalse(resp["ok"])
             self.assertEqual(resp["downloading_models"], ["small", "mlx-tiny"])
             self.assertIn("正在后台下载", resp["error"])
@@ -1358,7 +1358,7 @@ class CleanupRunningTaskGuardTest(unittest.TestCase):
             ), mock.patch.object(server, "cleanup_all_files",
                                  return_value={"cleaned": [], "kept": []}) as m, \
                  mock.patch.object(server.dl_state, "downloading_keys", return_value=[]):
-                resp = json.loads(server.cleanup(include_models=True))
+                resp = json.loads(server.cleanup(all_tasks=True, dry_run=False, include_models=True))
             self.assertTrue(resp["ok"])  # 成功路径带 ok:true（#126 C2）
             m.assert_called_once_with(include_config=False, include_models=True)
         finally:
@@ -1599,7 +1599,7 @@ class GetConfigTest(unittest.TestCase):
 
     不传 provider_id → 只读汇总（app_config 过滤敏感项 + providers 掩码 + transcriber 状态 +
     cookie 平台名）；传 provider_id → 附加连通性探测（用已存 key，不接受 key 参数）。
-    写配置一律走 CLI（MCP 面无写配置工具，凭证红线最干净）。
+    普通偏好由 update_config 修改。凭证只在用户终端填写。
     """
 
     def _patch_reads(self):

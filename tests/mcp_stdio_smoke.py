@@ -1,4 +1,4 @@
-"""隔离 stdio 冒烟：源码/wheel，验证 11 工具、预检、转写导出与模板；不下载视频/模型。"""
+"""隔离 stdio 冒烟：源码/wheel，验证工具、偏好、预检、转写导出与模板；不下载视频/模型。"""
 import argparse
 import asyncio
 import base64
@@ -20,6 +20,7 @@ from mcp.client.stdio import stdio_client
 EXPECTED = sorted([
     "batch_generate_notes", "cleanup", "generate_note", "get_config", "health_check",
     "inspect_video", "inspect_video_segment", "list_tasks", "prepare_note_material", "process_media", "task",
+    "update_config",
 ])
 REPOSITORY = "https://github.com/HuangYincan/VideoNote-MCP"
 
@@ -73,6 +74,28 @@ async def smoke_artifacts(session: ClientSession, data: Path):
     content = json.loads((task_dir / "gen" / "transcript.export.json").read_text(encoding="utf-8"))
     assert content["full_text"] == transcript["full_text"]
     assert cache.read_text(encoding="utf-8") == "[]"
+    # A missing ID or misspelled flag must never turn a preview into a deletion.
+    for args in ({}, {"task_id": task_id}, {"all_tasks": True}):
+        assert payload(await session.call_tool("cleanup", args))["dry_run"] is True
+    for args in ({"taskId": task_id}, {"task_id": task_id, "dryRun": True}, {"dry_run": False}):
+        assert (await session.call_tool("cleanup", args)).isError
+    assert cache.is_file()
+    # Status is bounded, while paging and file exports still cover the whole transcript.
+    segments = [{"start": i, "end": i + 1, "text": f"句{i}"} for i in range(53)]
+    transcript = {"segments": segments, "full_text": " ".join(s["text"] for s in segments)}
+    (task_dir / "result.json").write_text(json.dumps({
+        "kind": "material", "transcript": transcript,
+    }), encoding="utf-8")
+    preview = payload(await session.call_tool("task", {"task_id": task_id}))["result"]["transcript"]
+    assert len(preview["segments"]) == 50
+    rest = payload(await session.call_tool("task", {
+        "task_id": task_id, "action": "transcript", "segment_range": preview["meta"]["next_segment_range"],
+    }))
+    assert rest["meta"]["next_segment_range"] is None
+    assert preview["segments"] + rest["segments"] == segments
+    assert payload(await session.call_tool("process_media", {"task_id": task_id, "formats": ["json"]}))["ok"]
+    saved = json.loads((task_dir / "gen" / "transcript.export.json").read_text(encoding="utf-8"))
+    assert saved["full_text"] == transcript["full_text"] and len(saved["segments"]) == 53
     status_file.write_text('{"status":"FAILED"}', encoding="utf-8")
     failed = payload(await session.call_tool("process_media", {"task_id": task_id}))
     assert not failed["ok"] and "FAILED" in failed["error"]
@@ -124,7 +147,7 @@ async def smoke_segment(session: ClientSession, data: Path):
     print("stdio OK: MP4, timestamped sheet, frame and audio")
 
 
-async def smoke(package_root: Path, data: Path):
+async def smoke(package_root: Path, data: Path, tools_json: Path | None = None):
     params = StdioServerParameters(
         command=sys.executable, args=["-m", "videonote_mcp"], cwd=str(data.parent),
         env={"PYTHONPATH": str(package_root), "PATH": os.environ.get("PATH", ""),
@@ -138,6 +161,9 @@ async def smoke(package_root: Path, data: Path):
             assert init.serverInfo.websiteUrl == REPOSITORY
             assert "health_check" in init.instructions and "process_media" in init.instructions
             tools = await session.list_tools()
+            if tools_json:
+                tools_json.write_text(tools.model_dump_json(by_alias=True, exclude_none=True, indent=2),
+                                      encoding="utf-8")
             assert sorted(t.name for t in tools.tools) == EXPECTED
             for name in ("prepare_note_material", "generate_note", "batch_generate_notes"):
                 fields = next(t for t in tools.tools if t.name == name).inputSchema["properties"]
@@ -148,6 +174,11 @@ async def smoke(package_root: Path, data: Path):
             assert not segment.inputSchema.get("required")
             assert segment.inputSchema["properties"]["use_video_model"]["default"] is False
             for tool in tools.tools:
+                assert tool.title and tool.description and tool.annotations, tool.name
+                assert tool.inputSchema["additionalProperties"] is False
+                fields = tool.inputSchema["properties"]
+                assert all(field.get("description") for field in fields.values()), tool.name
+                assert not {"api_key", "cookie", "hf_token"} & fields.keys(), tool.name
                 if tool.name in ("inspect_video_segment", "prepare_note_material"):
                     assert "agent_can_view_video" in tool.inputSchema["properties"]
                     assert "只能看" in tool.description
@@ -159,6 +190,18 @@ async def smoke(package_root: Path, data: Path):
             assert "media" in task_tool.inputSchema["properties"]["action"]["enum"]
             health = payload(await session.call_tool("health_check"))
             config = payload(await session.call_tool("get_config"))
+            assert {"provider_id", "model_name", "style"} <= config["note_defaults"].keys()
+            changes = {"default_style": "tutorial", "default_export_formats": ["srt", "json"]}
+            preview = payload(await session.call_tool("update_config", {"changes": changes, "dry_run": True}))
+            assert not preview["applied"]
+            assert (await session.call_tool("update_config", {"changes": {"api_key": "invalid"}})).isError
+            saved = payload(await session.call_tool("update_config", {"changes": changes}))
+            assert saved["applied"]
+            current = payload(await session.call_tool("get_config"))["preferences"]
+            assert {key: current[key] for key in changes} == changes
+            payload(await session.call_tool("update_config", {"reset": list(changes)}))
+            assert payload(await session.call_tool("get_config"))["preferences"] == config["preferences"]
+            assert health["available_slots"] == health["max_workers"]
             assert health["project"]["repository"] == config["project"]["repository"] == REPOSITORY
             assert init.serverInfo.version == health["server_version"] == config["project"]["server_version"]
             assert health["data_dir"] == str(data)
@@ -194,12 +237,13 @@ async def smoke(package_root: Path, data: Path):
                 "action": "template", "template_id": "latex-math-note", "template_file": "../../config.json",
             })
             assert traversal.isError
-    print("stdio OK: metadata, 11 tools, local inspection, transcript fallback/export, resources, 3 offline templates (licenses verified), path rejection")
+    print(f"stdio OK: metadata, {len(EXPECTED)} tools, preferences, local inspection, transcript fallback/export, resources, 3 offline templates (licenses verified), path rejection")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--wheel", type=Path)
+    parser.add_argument("--tools-json", type=Path, help="将实际 MCP tools/list 响应保存为 JSON，供 TDQS 离线检查")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="videonote-smoke-") as temporary:
         root = Path(temporary).resolve()
@@ -244,7 +288,7 @@ def main():
         assert "9. 语言 / Language" in switched and "1. Agents" in switched and "Exited setup" in switched
         assert "1. Agents" in setup("8\n")  # A fresh process uses the saved language.
         assert "1. Agent 管理" in setup("8\n", "--lang", "zh")
-        asyncio.run(smoke(package_root, root / "data"))
+        asyncio.run(smoke(package_root, root / "data", args.tools_json))
 
 
 if __name__ == "__main__":

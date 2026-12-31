@@ -105,7 +105,7 @@ class CleanupAllOkTest(unittest.TestCase):
         marker.mkdir(exist_ok=True)
         (marker / "video.mp4").write_bytes(b"x")
         try:
-            resp = json.loads(server.cleanup())
+            resp = json.loads(server.cleanup(all_tasks=True, dry_run=False))
             self.assertTrue(resp["ok"])
             self.assertIn("note_results", resp["cleaned"])
             self.assertFalse(marker.exists())

@@ -4067,13 +4067,14 @@ wheels = [
 
 [[package]]
 name = "videonote"
-version = "0.3.1"
+version = "0.3.2"
 source = { editable = "." }
 dependencies = [
     { name = "av" },
     { name = "cryptography" },
     { name = "faster-whisper" },
     { name = "ffmpeg-python" },
+    { name = "filelock" },
     { name = "gmssl" },
     { name = "httpx" },
     { name = "huggingface-hub" },
@@ -4125,6 +4126,7 @@ requires-dist = [
     { name = "cryptography", specifier = ">=50.0.0" },
     { name = "faster-whisper", specifier = ">=1.2.0" },
     { name = "ffmpeg-python", specifier = ">=0.2.0" },
+    { name = "filelock", specifier = ">=3.12" },
     { name = "funasr", marker = "extra == 'funasr'" },
     { name = "gmssl", specifier = ">=3.2.2" },
     { name = "httpx", specifier = ">=0.28.1" },

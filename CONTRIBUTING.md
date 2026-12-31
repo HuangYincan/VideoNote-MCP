@@ -61,9 +61,33 @@ CLI 的 `setup` / `login` 可能写入真实配置，请在本机终端按需运
 
 - 发布包 MCP 配置：[`examples/mcp.example.json`](examples/mcp.example.json)。
 - 源码 MCP 配置：[`examples/mcp.source.example.json`](examples/mcp.source.example.json)。替换仓库绝对路径；登录 CLI 与 MCP 使用同一份源码和 `VIDEONOTE_DATA_DIR` / `VIDEONOTE_CONFIG_DIR`。
-- MCP 冒烟用官方 SDK 的 stdio 客户端初始化并校验 **11 个工具的精确名单**，由 `.github/workflows/ci.yml` 调用 `tests/mcp_stdio_smoke.py`（名单在 `EXPECTED`）；同时验证来源说明、Resources、三套模板及许可证复制，只 import server 不能代替协议验证。
+- MCP 冒烟用官方 SDK 的 stdio 客户端初始化并校验 **12 个工具的精确名单**，由 `.github/workflows/ci.yml` 调用 `tests/mcp_stdio_smoke.py`（名单在 `EXPECTED`）；同时验证偏好预览、保存和重置、来源说明、Resources、三套模板及许可证复制，只 import server 不能代替协议验证。
 - 历史第三方模板按 `videonote_mcp/templates/provenance.json` 校验原字节；`.gitattributes` 仅对恢复的原件关闭换行转换/空白检查，并将 PDF 标为二进制。不要格式化原件，新指南和代码仍走正常检查。
 - 分发相关改动还需 `uv build --no-sources --build-constraints tools/release-constraints.txt`，检查 wheel/sdist 不包含 Skills/commands，但须含 `videonote_mcp/templates/` 及原许可证。先用 `uv run --frozen python tests/verify_distribution.py --tag v<版本>` 核对两种分发包和源码，设置 `wheel="dist/videonote-<版本>-py3-none-any.whl"`，再执行 `uv run --isolated --no-project --python 3.12 --with "$wheel" python tests/mcp_stdio_smoke.py --wheel "$wheel"`。这样可以覆盖用户新装时解析的依赖，并在独立目录验证模型客户端与 MCP stdio。
+
+### 核对 MCP 工具定义
+
+修改工具后用官方客户端导出实际的 `tools/list`，再用 [TDQS CLI](https://tdqs.dev/cli) 检查参数说明、注解和结构。安装好 CLI 后，`lint` 无需模型密钥。此命令只运行静态检查，Glama 另行计算线上评分。
+
+```bash
+catalog_dir="$(mktemp -d)"
+uv run --frozen python tests/mcp_stdio_smoke.py --tools-json "$catalog_dir/tools.json"
+uvx --python 3.12 tdqs==0.1.0 lint --file "$catalog_dir/tools.json" --server-name videonote --fail-on warning
+```
+
+### Docker 和 Glama
+
+仓库的 Dockerfile 直接运行 stdio 入口 `/app/.venv/bin/videonote`。使用 `docker run --rm -i` 连接，挂载 `/app/data` 持久化任务、配置和模型。挂载目录需对容器内的 UID 1000 可写。已有独立模型卷可将它挂到 `/app/data/models`。
+
+[Glama 管理页](https://glama.ai/mcp/servers/HuangYincan/VideoNote-MCP/admin/dockerfile) 使用自己的构建表单。选择 Debian trixie-slim 和 Python 3.12，依次添加以下构建步骤。
+
+```sh
+apt-get update && apt-get install -y --no-install-recommends ffmpeg && rm -rf /var/lib/apt/lists/*
+uv sync --frozen --no-dev --no-cache --python 3.12
+/app/.venv/bin/videonote --version && ffmpeg -version && ffprobe -version
+```
+
+启动命令为 `["mcp-proxy", "--", "/app/.venv/bin/videonote"]`。核对 Repository 的提交、构建日志里的 `serverInfo.version` 和实际工具列表。授权发布后检查 [Releases](https://glama.ai/mcp/servers/HuangYincan/VideoNote-MCP/admin/releases) 的 Latest 标记与公开页评估日期。若仓库已同步但展示旧工具，先查最近一次构建的启动日志。
 
 ## 维护与代码导航
 

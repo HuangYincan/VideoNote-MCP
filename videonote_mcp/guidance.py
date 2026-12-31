@@ -6,8 +6,17 @@ REPOSITORY_URL = "https://github.com/HuangYincan/VideoNote-MCP"
 MANUAL_PATH = "docs/04-使用手册.md"
 
 SERVER_INSTRUCTIONS = f"""VideoNote-MCP：视频转写与笔记，官方仓库 {REPOSITORY_URL}。无需安装 Skills。
-首次使用或异常时先 health_check、get_config，按 checks[].next_steps 处理；默认当前 Agent 写笔记，
-不因未配置 LLM key 阻塞：inspect_video → prepare_note_material → task 轮询 → 读取转写和可用视频分析写笔记。
+首次使用或异常时先 health_check、get_config，按 checks[].next_steps 处理。inspect_video 只解析来源和分集。
+整片优先 prepare_note_material，由当前 Agent 根据转写和画面写笔记，无需总结模型密钥。
+用户要求修改后续偏好时，先查 get_config().preferences，用 update_config(changes=...) 保存后读回确认。
+可用 dry_run=true 预览，用 reset 指定需要恢复默认值的字段。CLI 等价命令为 videonote config show/set/reset。
+临时需求直接传任务参数。凭证、服务地址与路径权限不通过 update_config 修改。
+preferences.agent_direct=false 表示偏好已配置的总结模型。经授权后单篇用 generate_note，批量用 batch_generate_notes。
+供应商与模型默认值见 note_defaults。调用远程服务可能上传素材和收费，仅按用户授权操作。
+提交后用原 task_id 调用 task 轮询，勿重复提交。忘记 ID 用 list_tasks(limit=20) 查找。
+素材状态最多附前 50 段。若 result.transcript.meta.next_segment_range 非空，用 task(action="transcript",
+segment_range=该范围) 续读，按 meta.next_segment_range 读到 null。未读完时不要声称已覆盖全片。
+清理先调用 cleanup 预览。用户确认后传 dry_run=false 及完整 task_id，仅确认清空全部任务时用 all_tasks=true。
 素材策略 media_mode 默认 auto，intent 传任务目标。用户只要字幕用 speed，要求完整音视频用 quality。
 先判断自己能否直接分析连续视频。能看视频时用视频工具打开 clips[].path 或 video_path。
 只能看图片、抽帧或读文字时，首次调用 inspect_video_segment 或 prepare_note_material 就传
@@ -67,11 +76,12 @@ def add_next_steps(checks: list[dict]) -> None:
         ffmpeg = "使用当前发行版的包管理器安装 FFmpeg；Debian/Ubuntu 示例：sudo apt install ffmpeg。"
     steps = {
         "ffmpeg": [ffmpeg, "重启 MCP 客户端以刷新 PATH，再调用 health_check。"],
+        "ffprobe": [ffmpeg, "确认 ffprobe 与 ffmpeg 都在 PATH 中，重启 MCP 客户端后再调用 health_check。"],
         "db": ["检查 data_dir 的可写权限与数据库占用；保留数据库，不自动删除或重建。", "对照官方使用手册排查后重试 health_check。"],
         "encryption": ["检查配置目录可写性；不要删除已有加密密钥，也不要把密钥或配置原文发给 Agent。", "修复权限后重新运行同版本 videonote setup，再调用 health_check。"],
         "disk": ["确认 data_dir 可访问并检查可用空间。", "需要清理时先 cleanup(dry_run=True) 预览，得到用户确认后再清理，不删除配置/模型。", "重新调用 health_check。"],
-        "transcriber": ["先调用 get_config 确认引擎与模型状态；正在下载时等待，不重复发起下载。", "在用户终端运行同版本 videonote setup，检查转写引擎、模型下载或云端配置；凭证不经对话。", "核对 CLI/MCP 的数据与配置目录一致，再调用 health_check。"],
-        "provider": ["仅走 generate_note/batch_generate_notes 后备 LLM 才需要供应商配置。", "用户终端运行同版本 videonote setup；不要把 API Key 发给 Agent。", "重新调用 health_check(need_provider=True)。"],
+        "transcriber": ["用 get_config 检查引擎和下载进度，正在下载时不要重复发起。", "按用户要求用 update_config 更换引擎或规格。获准下载后可运行同版本 videonote transcriber download <size> --engine <engine>，仅限 fast-whisper / mlx-whisper 内置规格。", "核对 CLI/MCP 的数据与配置目录一致，再调用 health_check。"],
+        "provider": ["仅使用后备 LLM 时需要供应商。用 get_config 查看已启用的账户和模型。", "经用户授权，用 update_config 设置 default_provider_id 与 default_model。缺少凭证时由用户在本机运行 videonote setup。", "重新调用 health_check(need_provider=True)。"],
         "queue": ["用 list_tasks / task 查看运行中的任务并等待完成；仅经用户确认后取消不再需要的任务。", "空出运行名额后重试，不重复提交同一视频。"],
     }
     for check in checks:
