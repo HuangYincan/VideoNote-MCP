@@ -1,6 +1,5 @@
 # VideoNote-Mcp —— MCP server（stdio）
-# 用途：Docker 部署 / Glama (glama.ai/mcp/servers) 校验（提交时把本文件内容粘到 Glama 的 Dockerfile 栏）
-# 启动：无参数运行 = MCP stdio server（客户端 attach stdin/stdout）
+# 本地 Docker 部署使用 stdio。Glama 托管构建的步骤与代理命令见 CONTRIBUTING.md。
 FROM python:3.12-slim
 
 # FFmpeg（音频/视频处理必需）
@@ -12,21 +11,28 @@ WORKDIR /app
 # 安装 uv
 RUN pip install --no-cache-dir uv
 
-# 复制项目（源码必须与依赖一起就位，uv sync 会构建并安装本包，wheel 含 app/**）
-COPY pyproject.toml uv.lock README.md ./
+# 代码或文档变化时复用依赖层，避免重新下载转写引擎。
+COPY pyproject.toml uv.lock ./
+RUN uv sync --frozen --no-dev --no-cache --no-install-project
+
+COPY README.md ./
 COPY videonote_mcp/ videonote_mcp/
 COPY app/ app/
 
-# 按锁文件安装依赖 + 本项目（--no-dev：不带可选依赖）
-RUN uv sync --no-dev --frozen
+# 在构建时安装本项目，并验证实际启动入口。
+RUN uv sync --frozen --no-dev --no-cache \
+    && /app/.venv/bin/videonote --version \
+    && ffmpeg -version && ffprobe -version
 
-# 非 root 运行（docs/05 第 16 轮 A3）：SSRF/文件写等被利用时容器内不放大到 root。
-# 数据目录随 HOME（/home/videonote/.local/share/videonote-mcp）走，/app 交给用户写。
+# 保持源码部署的数据路径。运行用户只需写入数据目录和自己的 HOME。
 RUN useradd --create-home --uid 1000 videonote \
-    && chown -R videonote:videonote /app
+    && install -d -o videonote -g videonote -m 0700 /app/data
 
 USER videonote
-ENV HOME=/home/videonote
+ENV HOME=/home/videonote \
+    VIDEONOTE_DATA_DIR=/app/data \
+    VIDEONOTE_MODEL_DIR=/app/data/models \
+    PYTHONDONTWRITEBYTECODE=1
 
-# MCP server（无参数 = stdio 模式）
-CMD ["uv", "run", "videonote"]
+# 直接用已安装的 stdio 入口，离线启动也不会重新解析依赖。
+CMD ["/app/.venv/bin/videonote"]

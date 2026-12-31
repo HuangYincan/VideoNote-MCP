@@ -1,6 +1,6 @@
 [project]
 name = "videonote"
-version = "0.3.1"
+version = "0.3.2"
 description = "VideoNote 能力 MCP 封装：视频链接 → AI Markdown 笔记（内嵌下载/转写/LLM 流水线，无需启动 FastAPI 后端）"
 readme = "README.md"
 # 上界 3.14：faster-whisper(ctranslate2) 等目前尚未提供 3.14 wheel
@@ -21,11 +21,15 @@ dependencies = [
     # >=1.2.0：WhisperModel 才有 revision kwarg（#142 A2 固定模型版本；1.1.1 无此参，传了会 TypeError）
     "faster-whisper>=1.2.0",
     "ffmpeg-python>=0.2.0",
-    "av>=16",  # Seek in MP4 over bounded HTTP Range reads
+    # faster-whisper 1.2.1 passes metadata_errors, removed in PyAV 19
+    # (SYSTRAN/faster-whisper#1589). Keep MP4 seeking and audio decoding working.
+    "av>=16,<19",
     "huggingface_hub>=0.30.0",
     "httpx>=0.28.1",
     "pillow>=11.0.0",
     "pydantic>=2.11.2",
+    # MCP 与非交互 CLI 可能同时更新同一组偏好。
+    "filelock>=3.12",
     "python-dotenv>=1.1.0",
     "requests>=2.32.3",
     "SQLAlchemy>=2.0.41",
