@@ -4122,7 +4122,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "av", specifier = ">=16" },
+    { name = "av", specifier = ">=16,<19" },
     { name = "cryptography", specifier = ">=50.0.0" },
     { name = "faster-whisper", specifier = ">=1.2.0" },
     { name = "ffmpeg-python", specifier = ">=0.2.0" },

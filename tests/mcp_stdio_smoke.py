@@ -111,6 +111,12 @@ async def smoke_segment(session: ClientSession, data: Path):
         "testsrc2=size=256x144:duration=4:rate=10", "-f", "lavfi", "-i",
         "sine=duration=4", "-c:v", "libx264", "-c:a", "aac", str(source),
     ], check=True)
+    # A fresh install can resolve a different PyAV than uv.lock. Exercise Whisper's
+    # actual decoder without downloading weights or starting an inference job.
+    from faster_whisper.audio import decode_audio
+
+    samples = decode_audio(str(source), sampling_rate=16000)
+    assert samples.ndim == 1 and 3.9 <= len(samples) / 16000 <= 4.1 and samples.any()
     job = payload(await session.call_tool("inspect_video_segment", {
         "video_url": str(source), "start": 0.5, "end": 2.5,
     }))
@@ -144,7 +150,7 @@ async def smoke_segment(session: ClientSession, data: Path):
         assert attachment.type == ("audio" if kind == "audio" else "image")
         raw = base64.b64decode(attachment.data, validate=True)
         assert raw.startswith(b"RIFF" if kind == "audio" else b"\xff\xd8\xff")
-    print("stdio OK: MP4, timestamped sheet, frame and audio")
+    print("stdio OK: faster-whisper audio decode, MP4, timestamped sheet, frame and audio")
 
 
 async def smoke(package_root: Path, data: Path, tools_json: Path | None = None):

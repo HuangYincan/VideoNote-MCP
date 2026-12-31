@@ -21,7 +21,9 @@ dependencies = [
     # >=1.2.0：WhisperModel 才有 revision kwarg（#142 A2 固定模型版本；1.1.1 无此参，传了会 TypeError）
     "faster-whisper>=1.2.0",
     "ffmpeg-python>=0.2.0",
-    "av>=16",  # Seek in MP4 over bounded HTTP Range reads
+    # faster-whisper 1.2.1 passes metadata_errors, removed in PyAV 19
+    # (SYSTRAN/faster-whisper#1589). Keep MP4 seeking and audio decoding working.
+    "av>=16,<19",
     "huggingface_hub>=0.30.0",
     "httpx>=0.28.1",
     "pillow>=11.0.0",
